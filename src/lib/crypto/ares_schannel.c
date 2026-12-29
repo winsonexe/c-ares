@@ -566,6 +566,90 @@ done:
   return ok;
 }
 
+/* Match the server's binary IP address against the certificate's
+ * subjectAltName iPAddress entries (RFC 8310 section 8.1, RFC 9462 section
+ * 4.2): exact 4-byte IPv4 or 16-byte IPv6 match only.  Fails closed on a
+ * missing extension, decode error, or allocation failure. */
+static ares_bool_t schan_cert_matches_ip(PCCERT_CONTEXT          cert,
+                                         const struct ares_addr *addr)
+{
+  const unsigned char *ip    = NULL;
+  DWORD                iplen = 0;
+  PCERT_EXTENSION      ext;
+  CERT_ALT_NAME_INFO  *alt         = NULL;
+  DWORD                alt_len     = 0;
+  size_t               entries_len = 0;
+  ares_buf_t          *buf         = NULL;
+  ares_bool_t          matched     = ARES_FALSE;
+
+  if (cert == NULL || cert->pCertInfo == NULL || addr == NULL) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  if (addr->family == AF_INET) {
+    ip    = (const unsigned char *)&addr->addr.addr4;
+    iplen = (DWORD)sizeof(addr->addr.addr4);
+  } else if (addr->family == AF_INET6) {
+    ip    = (const unsigned char *)&addr->addr.addr6._S6_un._S6_u8;
+    iplen = (DWORD)sizeof(addr->addr.addr6._S6_un._S6_u8);
+  } else {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  if (iplen != 4 && iplen != 16) {
+    return ARES_FALSE; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  ext = CertFindExtension(szOID_SUBJECT_ALT_NAME2, cert->pCertInfo->cExtension,
+                          cert->pCertInfo->rgExtension);
+  if (ext == NULL) {
+    return ARES_FALSE;
+  }
+
+  if (!CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME,
+                           ext->Value.pbData, ext->Value.cbData,
+                           CRYPT_DECODE_ALLOC_FLAG, NULL, &alt, &alt_len) ||
+      alt == NULL) {
+    goto done;
+  }
+
+  if (alt->cAltEntry == 0 || alt->rgAltEntry == NULL ||
+      ares_size_t_mul_overflow((size_t)alt->cAltEntry,
+                               sizeof(CERT_ALT_NAME_ENTRY), &entries_len)) {
+    goto done; /* LCOV_EXCL_LINE: DefensiveCoding */
+  }
+
+  buf =
+    ares_buf_create_const((const unsigned char *)alt->rgAltEntry, entries_len);
+  if (buf == NULL) {
+    goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+  }
+
+  while (ares_buf_len(buf) >= sizeof(CERT_ALT_NAME_ENTRY)) {
+    CERT_ALT_NAME_ENTRY entry;
+
+    if (ares_buf_fetch_bytes(buf, (unsigned char *)&entry, sizeof(entry)) !=
+        ARES_SUCCESS) {
+      break; /* LCOV_EXCL_LINE: DefensiveCoding */
+    }
+    if (entry.dwAltNameChoice != CERT_ALT_NAME_IP_ADDRESS) {
+      continue;
+    }
+    if (entry.IPAddress.pbData != NULL && entry.IPAddress.cbData == iplen &&
+        memcmp(entry.IPAddress.pbData, ip, (size_t)iplen) == 0) {
+      matched = ARES_TRUE;
+      break;
+    }
+  }
+
+done:
+  ares_buf_destroy(buf);
+  if (alt != NULL) {
+    LocalFree(alt);
+  }
+  return matched;
+}
+
 static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
 {
   SECURITY_STATUS  ss;
@@ -595,6 +679,11 @@ static ares_conn_err_t schan_verify_cert(ares_tls_t *tls)
       rv = ARES_CONN_ERR_SECURITY;
       goto done;
     }
+  } else if (!schan_cert_matches_ip(cert, &tls->conn->server->addr)) {
+    /* Strict without hostname: require an exact SAN iPAddress match before
+     * running chain validation with pwszServerName = NULL */
+    rv = ARES_CONN_ERR_SECURITY;
+    goto done;
   }
 
   /* System roots first, through the default chain engine (roots already in

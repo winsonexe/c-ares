@@ -303,6 +303,8 @@ public:
     connfds_.clear();
 #ifdef CARES_USE_CRYPTO
     tls_conns_.clear();
+    tls_ch_bufs_.clear();
+    tls_ch_done_.clear();
 #endif
     free(tcp_data_);
     tcp_data_     = NULL;
@@ -420,6 +422,18 @@ public:
   {
     return tls_early_queries_;
   }
+
+  // Whether at least one TLS ClientHello was observed, and the SNI host_name
+  // from the most recent one (empty if the client sent no SNI extension).
+  bool HasObservedTLSClientHello() const
+  {
+    return tls_ch_observed_;
+  }
+
+  const std::string &LastTLSSNI() const
+  {
+    return tls_last_sni_;
+  }
 #endif
 
 private:
@@ -442,6 +456,9 @@ private:
   // Write any pending outbound ciphertext for a TLS connection to its socket.
   void FlushTLS(ares_socket_t fd, test::TlsServerConn *conn,
                 bool corrupt = false);
+  // Inspect incoming bytes for the initial TLS ClientHello SNI extension.
+  void ObserveTLSClientHello(ares_socket_t fd, const unsigned char *data,
+                             size_t len);
 #endif
   unsigned short udpport_;
   unsigned short tcpport_;
@@ -462,11 +479,15 @@ private:
 #ifdef CARES_USE_CRYPTO
   std::shared_ptr<test::TlsServerCtx>                           tls_ctx_;
   std::map<ares_socket_t, std::unique_ptr<test::TlsServerConn>> tls_conns_;
+  std::map<ares_socket_t, std::vector<unsigned char>>           tls_ch_bufs_;
+  std::set<ares_socket_t>                                       tls_ch_done_;
   TlsHandshakeMode tls_hs_mode_            = kTlsHsNormal;
   int              tls_full_handshakes_    = 0;
   int              tls_resumed_handshakes_ = 0;
   size_t           tls_early_queries_      = 0;
   bool             tls_corrupt_app_        = false;
+  bool             tls_ch_observed_        = false;
+  std::string      tls_last_sni_;
 #endif
 };
 

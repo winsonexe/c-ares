@@ -713,6 +713,7 @@ void MockServer::ProcessFD(ares_socket_t fd) {
     auto tls_it = tls_conns_.find(fd);
     if (tls_it != tls_conns_.end()) {
       test::TlsServerConn *conn = tls_it->second.get();
+      ObserveTLSClientHello(fd, buffer, (size_t)len);
       conn->FeedCipher(buffer, (size_t)len);
 
       /* Test-injected server misbehavior during the handshake */
@@ -823,6 +824,8 @@ void MockServer::CloseConn(ares_socket_t fd)
   connfds_.erase(fd);
 #ifdef CARES_USE_CRYPTO
   tls_conns_.erase(fd);
+  tls_ch_bufs_.erase(fd);
+  tls_ch_done_.erase(fd);
 #endif
   sclose(fd);
   free(tcp_data_);
@@ -831,6 +834,124 @@ void MockServer::CloseConn(ares_socket_t fd)
 }
 
 #ifdef CARES_USE_CRYPTO
+void MockServer::ObserveTLSClientHello(ares_socket_t        fd,
+                                       const unsigned char *data, size_t len)
+{
+  if (tls_ch_done_.count(fd) != 0) {
+    return;
+  }
+  std::vector<unsigned char> &buf = tls_ch_bufs_[fd];
+  if (buf.size() < 16384) {
+    size_t add = std::min(len, (size_t)16384 - buf.size());
+    buf.insert(buf.end(), data, data + add);
+  }
+  if (buf.size() < 5) {
+    return;
+  }
+  if (buf[0] != 0x16) {
+    tls_ch_done_.insert(fd);
+    tls_ch_bufs_.erase(fd);
+    return;
+  }
+  size_t rec_len = ((size_t)buf[3] << 8) | buf[4];
+  if (buf.size() < 5 + rec_len) {
+    return;
+  }
+  tls_ch_done_.insert(fd);
+
+  size_t end = 5 + rec_len;
+  size_t pos = 5;
+  /* Handshake header: ClientHello (1) + 3-byte length */
+  if (pos + 4 > end || buf[pos] != 0x01) {
+    tls_ch_bufs_.erase(fd);
+    return;
+  }
+  size_t hs_len =
+    ((size_t)buf[pos + 1] << 16) | ((size_t)buf[pos + 2] << 8) | buf[pos + 3];
+  pos += 4;
+  if (pos + hs_len > end) {
+    tls_ch_bufs_.erase(fd);
+    return;
+  }
+  end = pos + hs_len;
+
+  /* legacy_version (2) + random (32) */
+  if (pos + 34 > end) {
+    tls_ch_bufs_.erase(fd);
+    return;
+  }
+  pos += 34;
+
+  /* legacy_session_id (1-byte length + bytes) */
+  if (pos + 1 > end || pos + 1 + buf[pos] > end) {
+    tls_ch_bufs_.erase(fd);
+    return;
+  }
+  pos += 1 + buf[pos];
+
+  /* cipher_suites (2-byte length + bytes) */
+  if (pos + 2 > end) {
+    tls_ch_bufs_.erase(fd);
+    return;
+  }
+  size_t cs_len  = ((size_t)buf[pos] << 8) | buf[pos + 1];
+  pos           += 2;
+  if (pos + cs_len > end) {
+    tls_ch_bufs_.erase(fd);
+    return;
+  }
+  pos += cs_len;
+
+  /* legacy_compression_methods (1-byte length + bytes) */
+  if (pos + 1 > end || pos + 1 + buf[pos] > end) {
+    tls_ch_bufs_.erase(fd);
+    return;
+  }
+  pos += 1 + buf[pos];
+
+  tls_ch_observed_ = true;
+  tls_last_sni_.clear();
+
+  /* extensions (2-byte length + entries) */
+  if (pos + 2 <= end) {
+    size_t exts_len  = ((size_t)buf[pos] << 8) | buf[pos + 1];
+    pos             += 2;
+    size_t exts_end  = (pos + exts_len <= end) ? (pos + exts_len) : end;
+    while (pos + 4 <= exts_end) {
+      size_t ext_type  = ((size_t)buf[pos] << 8) | buf[pos + 1];
+      size_t ext_len   = ((size_t)buf[pos + 2] << 8) | buf[pos + 3];
+      pos             += 4;
+      if (pos + ext_len > exts_end) {
+        break;
+      }
+      /* RFC 6066 section 3: server_name extension (type 0) */
+      if (ext_type == 0 && ext_len >= 2) {
+        size_t list_len = ((size_t)buf[pos] << 8) | buf[pos + 1];
+        size_t epos     = pos + 2;
+        size_t eend     = (epos + list_len <= pos + ext_len) ? (epos + list_len)
+                                                             : (pos + ext_len);
+        while (epos + 3 <= eend) {
+          unsigned char name_type = buf[epos];
+          size_t        name_len = ((size_t)buf[epos + 1] << 8) | buf[epos + 2];
+          epos += 3;
+          if (epos + name_len > eend) {
+            break;
+          }
+          if (name_type == 0) {
+            tls_last_sni_.assign(
+              reinterpret_cast<const char *>(buf.data() + epos), name_len);
+            break;
+          }
+          epos += name_len;
+        }
+        break;
+      }
+      pos += ext_len;
+    }
+  }
+  tls_ch_bufs_.erase(fd);
+}
+
 void MockServer::FlushTLS(ares_socket_t fd, test::TlsServerConn *conn,
                           bool corrupt)
 {
@@ -1119,9 +1240,14 @@ void MockChannelOptsTest::ConfigureDoTServers(int                  family,
       csv << ",";
     }
     csv << "dns+tls://" << (family == AF_INET ? "127.0.0.1" : "[::1]") << ":"
-        << server->tcpport() << "?verify=" << tls.verify;
-    if (tls.hostname != nullptr) {
-      csv << "&hostname=" << tls.hostname;
+        << server->tcpport();
+    if (tls.verify != nullptr) {
+      csv << "?verify=" << tls.verify;
+      if (tls.hostname != nullptr) {
+        csv << "&hostname=" << tls.hostname;
+      }
+    } else if (tls.hostname != nullptr) {
+      csv << "?hostname=" << tls.hostname;
     }
   }
 

@@ -101,12 +101,49 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
   EXPECT_EQ(ARES_EBADSTR,
             ares_set_servers_csv(channel, "dns+tls://1.2.3.4?verify=bogus"));
 
-  /* Fail closed on configurations that could never verify the intended
-   * identity: strict without an authentication name (it would be chain-only),
-   * an IP literal name (never a valid SNI, and only dNSName SANs are matched),
-   * and opportunistic with a name (which would never be checked) */
-  EXPECT_EQ(ARES_EBADSTR,
+  /* verify=strict without hostname authenticates by IP (SAN iPAddress) and
+   * round-trips with verify=strict preserved and no hostname */
+  EXPECT_EQ(ARES_SUCCESS,
             ares_set_servers_csv(channel, "dns+tls://1.2.3.4?verify=strict"));
+  char *csvip4 = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csvip4);
+  EXPECT_NE(nullptr, strstr(csvip4, "dns+tls://1.2.3.4"));
+  EXPECT_NE(nullptr, strstr(csvip4, "verify=strict"));
+  EXPECT_EQ(nullptr, strstr(csvip4, "hostname="));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csvip4));
+  char *csvip4_rt = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csvip4_rt);
+  EXPECT_STREQ(csvip4, csvip4_rt);
+  ares_free_string(csvip4);
+  ares_free_string(csvip4_rt);
+
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel, "dns+tls://[2001:db8::1]?verify=strict"));
+  char *csvip6 = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csvip6);
+  EXPECT_NE(nullptr, strstr(csvip6, "dns+tls://[2001:db8::1]"));
+  EXPECT_NE(nullptr, strstr(csvip6, "verify=strict"));
+  EXPECT_EQ(nullptr, strstr(csvip6, "hostname="));
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csvip6));
+  char *csvip6_rt = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csvip6_rt);
+  EXPECT_STREQ(csvip6, csvip6_rt);
+  ares_free_string(csvip6);
+  ares_free_string(csvip6_rt);
+
+  /* Same IP with verify=strict vs default (opportunistic) are distinct */
+  EXPECT_EQ(ARES_SUCCESS,
+            ares_set_servers_csv(
+              channel, "dns+tls://1.2.3.4?verify=strict,dns+tls://1.2.3.4"));
+  char *csvmodes = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csvmodes);
+  EXPECT_NE(nullptr, strstr(csvmodes, ","));
+  EXPECT_NE(nullptr, strstr(csvmodes, "verify=strict"));
+  ares_free_string(csvmodes);
+
+  /* Fail closed on contradictory or invalid configurations: an IP literal as
+   * hostname= (forbidden as SNI; omit hostname= to verify by IP instead), and
+   * opportunistic with a name (which would never be checked) */
   EXPECT_EQ(ARES_EBADSTR,
             ares_set_servers_csv(
               channel, "dns+tls://1.2.3.4?hostname=1.1.1.1&verify=strict"));
@@ -175,6 +212,122 @@ TEST_F(LibraryTest, TLSServerConfigCSV)
 }
 
 #ifdef CARES_USE_CRYPTO
+static ares_socket_t DoTStubSocket(int domain, int type, int protocol,
+                                   void *user_data)
+{
+  (void)domain;
+  (void)type;
+  (void)protocol;
+  (void)user_data;
+  return ARES_SOCKET_BAD;
+}
+
+static int DoTStubClose(ares_socket_t sock, void *user_data)
+{
+  (void)sock;
+  (void)user_data;
+  return 0;
+}
+
+static int DoTStubSetsockopt(ares_socket_t sock, ares_socket_opt_t opt,
+                             const void *val, ares_socklen_t val_size,
+                             void *user_data)
+{
+  (void)sock;
+  (void)opt;
+  (void)val;
+  (void)val_size;
+  (void)user_data;
+  return 0;
+}
+
+static int DoTStubConnect(ares_socket_t sock, const struct sockaddr *address,
+                          ares_socklen_t address_len, unsigned int flags,
+                          void *user_data)
+{
+  (void)sock;
+  (void)address;
+  (void)address_len;
+  (void)flags;
+  (void)user_data;
+  return -1;
+}
+
+static ares_ssize_t DoTStubRecvfrom(ares_socket_t sock, void *buffer,
+                                    size_t length, int flags,
+                                    struct sockaddr *address,
+                                    ares_socklen_t  *address_len,
+                                    void            *user_data)
+{
+  (void)sock;
+  (void)buffer;
+  (void)length;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  (void)user_data;
+  return -1;
+}
+
+static ares_ssize_t DoTStubSendto(ares_socket_t sock, const void *buffer,
+                                  size_t length, int flags,
+                                  const struct sockaddr *address,
+                                  ares_socklen_t address_len, void *user_data)
+{
+  (void)sock;
+  (void)buffer;
+  (void)length;
+  (void)flags;
+  (void)address;
+  (void)address_len;
+  (void)user_data;
+  return -1;
+}
+
+static unsigned int DoTStubIfNametoindex(const char *ifname, void *user_data)
+{
+  (void)user_data;
+  if (ifname != nullptr && strcmp(ifname, "eth0") == 0) {
+    return 1;
+  }
+  return 0;
+}
+
+/* Link-local IPv6 DoT server with verify=strict and no hostname round-trips
+ * with its interface scope preserved (the scope is not part of IP matching). */
+TEST_F(LibraryTest, TLSServerConfigCSVLinkLocalStrict)
+{
+  ares_channel_t                 *channel = nullptr;
+  struct ares_socket_functions_ex funcs;
+
+  ASSERT_EQ(ARES_SUCCESS, ares_init(&channel));
+  memset(&funcs, 0, sizeof(funcs));
+  funcs.version         = 1;
+  funcs.asocket         = DoTStubSocket;
+  funcs.aclose          = DoTStubClose;
+  funcs.asetsockopt     = DoTStubSetsockopt;
+  funcs.aconnect        = DoTStubConnect;
+  funcs.arecvfrom       = DoTStubRecvfrom;
+  funcs.asendto         = DoTStubSendto;
+  funcs.aif_nametoindex = DoTStubIfNametoindex;
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_socket_functions_ex(channel, &funcs, nullptr));
+
+  ASSERT_EQ(ARES_SUCCESS, ares_set_servers_csv(
+                            channel, "dns+tls://[fe80::1%eth0]?verify=strict"));
+  char *csv1 = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv1);
+  EXPECT_STREQ("dns+tls://[fe80::1%eth0]:853?verify=strict", csv1);
+  EXPECT_EQ(ARES_SUCCESS, ares_set_servers_csv(channel, csv1));
+  char *csv2 = ares_get_servers_csv(channel);
+  ASSERT_NE(nullptr, csv2);
+  EXPECT_STREQ(csv1, csv2);
+  ares_free_string(csv1);
+  ares_free_string(csv2);
+
+  ares_destroy(channel);
+}
+
 /* hostname= must be an LDH hostname of at least two labels.  OpenSSL 4 would
  * reject the other names when the session is created, so they are rejected
  * when parsing the configuration, on every backend and version. */
@@ -516,8 +669,9 @@ public:
     server_.udp_port               = 853;
     server_.tcp_port               = 853;
     server_.tls.use_tls            = ARES_TRUE;
-    /* No authentication name is configured here, so strict is chain-only
-     * verification against the injected CA (the cert's SAN is not checked). */
+    /* Match the kMockDoTHostname SAN generated by pki_.Init(). */
+    ares_strcpy(server_.tls.hostname, kMockDoTHostname,
+                sizeof(server_.tls.hostname));
     server_.tls.verify = ARES_TLS_VERIFY_STRICT;
 
     memset(&conn_, 0, sizeof(conn_));
@@ -1179,6 +1333,32 @@ TEST_F(LibraryTest, CryptoTLSSessionResumption)
   ASSERT_TRUE(h.ServerWrite(m, sizeof(m)));
   EXPECT_EQ(ARES_CONN_ERR_SUCCESS, h.ClientRead(rbuf, &rlen));
   EXPECT_NE(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+}
+
+/* Session-cache isolation with no hostname: an opportunistic session cached
+ * for an IP-only server is never looked up by a strict IP-only connection. */
+TEST_F(LibraryTest, CryptoTLSSessionResumptionIPOnlyIsolation)
+{
+  TLSHarness h;
+  ASSERT_TRUE(h.Init(true));
+
+  /* Switch to IP-only opportunistic and prime a session */
+  h.server_.tls.hostname[0] = '\0';
+  h.server_.tls.verify      = ARES_TLS_VERIFY_OPPORTUNISTIC;
+  ASSERT_TRUE(h.Reconnect(false));
+  ASSERT_TRUE(h.PrimeSession());
+
+  /* Strict without hostname must not see the opportunistic session */
+  h.server_.tls.verify = ARES_TLS_VERIFY_STRICT;
+  EXPECT_EQ(nullptr, ares_tls_session_get(h.channel_->crypto_ctx, &h.conn_));
+
+  /* Also verify fail-closed when address family is invalid in IP-only strict */
+  h.server_.addr.family = AF_UNSPEC;
+  ares_tls_t *bad_tls   = nullptr;
+  EXPECT_NE(ARES_SUCCESS,
+            ares_tls_create(&bad_tls, h.channel_->crypto_ctx, &h.conn_));
+  EXPECT_EQ(nullptr, bad_tls);
+  h.server_.addr.family = AF_INET;
 }
 
 TEST_F(LibraryTest, CryptoTLSEarlyDataAccept)
