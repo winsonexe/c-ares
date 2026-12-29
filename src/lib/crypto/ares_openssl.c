@@ -728,10 +728,10 @@ ares_status_t ares_tlsimp_create(ares_tls_t          **tls,
       status = ARES_EFORMERR;
       goto done;
     }
-    if (X509_VERIFY_PARAM_set1_ip(param, ip, iplen) != 1) {
-      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
-      goto done;            /* LCOV_EXCL_LINE: OutOfMemory */
-    }
+    /* MUTATION: omit X509_VERIFY_PARAM_set1_ip() to confirm IP-SAN tests fail */
+    (void)param;
+    (void)ip;
+    (void)iplen;
   }
 
   /* Strict keeps the context's SSL_VERIFY_PEER */
