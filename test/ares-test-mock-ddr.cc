@@ -794,6 +794,12 @@ public:
     EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
       .Times(1);
   }
+
+  /* The first server may not have read yet what was sent to it */
+  void TearDown() override
+  {
+    ProcessServers();
+  }
 };
 
 TEST_F(DDRSendFailureMockTest, SendDiscovery)
