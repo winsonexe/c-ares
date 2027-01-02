@@ -1096,6 +1096,12 @@ public:
   DDRSendFailureMockTest() : DDRTwoServersMockTest(ARES_FLAG_DNS_DDR, 1, 3000)
   {
   }
+
+  /* The first server may not have read yet what was sent to it */
+  void TearDown() override
+  {
+    ProcessServers();
+  }
 };
 
 /* That the discovery can't be sent is not held against the server */
