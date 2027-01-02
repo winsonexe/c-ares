@@ -100,10 +100,11 @@ public:
     Verify();
   }
 
-  void LookupTLS(int count = 1)
+  /* The test may start more queries meanwhile */
+  void LookupTLS(int count = 1, int more = 0)
   {
     EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(0);
-    EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(count);
+    EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(count + more);
     for (int i = 0; i < count; i++) {
       Lookup();
     }
@@ -469,6 +470,12 @@ TEST_F(DDRUpgradeMockTest, LostStall)
   LookupPlain();
   EXPECT_EQ(2, socket_.attempts);
   EXPECT_EQ(0, states_.failed);
+#  ifndef CARES_SYMBOL_HIDING
+  socket_.port = 0;
+  ExpectLifetime(60);
+  ExpectExpired();
+  EXPECT_EQ(3, socket_.attempts);
+#  endif
 }
 
 TEST_F(DDRUpgradeMockTest, LostReconnectStall)
@@ -1023,6 +1030,249 @@ TEST_F(DDRUpgradeMockTest, DestroyWhileConfirming)
   channel_ = NULL;
   EXPECT_EQ(ARES_EDESTRUCTION, result.status_);
 }
+
+#  ifndef CARES_SYMBOL_HIDING
+/* The server is asked again and the service is not, which is used meanwhile */
+TEST_F(DDRUpgradeMockTest, Refresh)
+{
+  Upgrade();
+  for (int i = 0; i < 2; i++) {
+    ExpectLifetime(100);
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(0);
+    LookupTLS();
+  }
+  EXPECT_EQ(1, socket_.attempts);
+}
+
+TEST_F(DDRUpgradeMockTest, LifetimeLimits)
+{
+  const int limits[][2] = {
+    { 0,       60   },
+    { 59,      60   },
+    { 61,      61   },
+    { 3599,    3599 },
+    { 3601,    3600 },
+    { 2000000, 3600 }
+  };
+  for (const int (&limit)[2] : limits) {
+    DNSPacket designation;
+    SetDesignation(&designation, kDiscovery, "dot.test", 853, limit[0]);
+    ON_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+      .WillByDefault(SetReply(&server_, &designation));
+    Upgrade();
+    ExpectLifetime(limit[1]);
+    ExpectExpired();
+    EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  }
+}
+
+/* The first record that expires counts (RFC 9460 section 2.4.2), here for an
+ * alias of an alias */
+TEST_F(DDRUpgradeMockTest, LifetimeAlias)
+{
+  const int ttls[][3] = {
+    { 100, 200, 300 },
+    { 200, 100, 300 },
+    { 300, 200, 100 }
+  };
+  for (const int (&ttl)[3] : ttls) {
+    DNSPacket alias;
+    DNSPacket second;
+    DNSPacket designation;
+    SetDesignation(&alias, kDiscovery, "alias.test", 0, ttl[0]);
+    SetDesignation(&second, "alias.test", "second.test", 0, ttl[1]);
+    SetDesignation(&designation, "second.test", "dot.test", 853, ttl[2]);
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+      .WillOnce(SetReply(&server_, &alias));
+    EXPECT_CALL(server_, OnRequest("alias.test", ARES_REC_TYPE_SVCB))
+      .WillOnce(SetReply(&server_, &second));
+    EXPECT_CALL(server_, OnRequest("second.test", ARES_REC_TYPE_SVCB))
+      .WillOnce(SetReply(&server_, &designation));
+    EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    LookupTLS();
+    ExpectLifetime(100);
+    ExpectExpired();
+    EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  }
+}
+
+class DDRUpgradeRetryMockTest : public DDRUpgradeMockTest {
+public:
+  DDRUpgradeRetryMockTest() : DDRUpgradeMockTest(ARES_FLAG_STAYOPEN, 1, 2)
+  {
+  }
+};
+
+/* When the discovery starts over, the alias it found before is not relevant */
+TEST_F(DDRUpgradeRetryMockTest, LifetimeAfterRetry)
+{
+  DNSPacket alias;
+  SetDesignation(&alias, kDiscovery, "alias.test", 0, 60);
+  EXPECT_CALL(server_, OnRequest("alias.test", ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReplyData(&server_, std::vector<byte>()));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReply(&server_, &alias))
+    .WillOnce(SetReply(&server_, &designation_));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(testing::AtMost(1));
+  Lookup();
+  Verify();
+  ExpectLifetime(100);
+  ExpectExpired();
+}
+
+/* The service is not used any more, except for a query that was sent already.
+ * It is used again when the server designates it again. */
+TEST_F(DDRUpgradeMockTest, RefreshWithdrawn)
+{
+  DNSPacket nxdomain;
+  DNSPacket other;
+  nxdomain.set_response().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
+  SetDesignation(&other, kDiscovery, "dot.test", 8443);
+  Upgrade();
+  for (const DNSPacket *reply : { &nodata_, &nxdomain, &other }) {
+    QueryResult result;
+    Later(100);
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+      .WillOnce(DoAll(InvokeWithoutArgs([&]() { Start(&result); }),
+                      SetReply(&server_, reply)));
+    LookupTLS(1, 1);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(0, socket_.Open());
+    LookupPlain();
+    ExpectLifetime(3600);
+
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    LookupPlain();
+    LookupTLS();
+  }
+  EXPECT_EQ(4, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
+class DDRUpgradeIgnoreTCMockTest : public DDRUpgradeMockTest {
+public:
+  DDRUpgradeIgnoreTCMockTest()
+    : DDRUpgradeMockTest(ARES_FLAG_STAYOPEN | ARES_FLAG_IGNTC)
+  {
+  }
+};
+
+/* This says nothing about the service, so it is still used.  The server is
+ * asked again after a while. */
+TEST_F(DDRUpgradeIgnoreTCMockTest, RefreshFails)
+{
+  DNSPacket refused;
+  DNSPacket notauth;
+  DNSPacket truncated;
+  DNSPacket alias;
+  DNSPacket loop;
+  refused.set_response().set_rcode(REFUSED).add_question(
+    new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
+  notauth.set_response()
+    .set_rcode(ARES_RCODE_NOTAUTH)
+    .add_question(new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
+  truncated.set_response().set_tc().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
+  SetDesignation(&alias, kDiscovery, "loop.test", 0);
+  SetDesignation(&loop, "loop.test", "loop.test", 0);
+  Upgrade();
+  for (const DNSPacket *reply : { &refused, &notauth, &truncated, &alias }) {
+    ExpectLifetime(100);
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+      .WillOnce(SetReply(&server_, reply));
+    EXPECT_CALL(server_, OnRequest("loop.test", ARES_REC_TYPE_SVCB))
+      .Times(reply == &alias ? 4 : 0)
+      .WillRepeatedly(SetReply(&server_, &loop));
+    LookupTLS();
+    ExpectLifetime(60);
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+      .WillOnce(SetReplyData(&server_, std::vector<byte>()));
+    LookupTLS();
+    ExpectLifetime(120);
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    LookupTLS();
+  }
+  EXPECT_EQ(1, socket_.attempts);
+  EXPECT_EQ(0, states_.failed);
+}
+
+/* The server is asked again after a minute if the service failed.  It is the
+ * first failure again if the service was confirmed meanwhile. */
+TEST_F(DDRUpgradeMockTest, LostDiscoversAgain)
+{
+  const unsigned short port = socket_.port;
+  Upgrade();
+  for (int i = 0; i < 2; i++) {
+    DisconnectIdle();
+    socket_.port = 0;
+    LookupPlain();
+    ExpectLifetime(60);
+    socket_.port = port;
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    LookupPlain();
+    LookupTLS();
+  }
+}
+
+/* A designation alone is not a success */
+TEST_F(DDRUpgradeMockTest, ConfirmationBackOff)
+{
+  socket_.port = 0;
+  for (int seconds : { 60, 120, 240 }) {
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    LookupPlain();
+    ExpectLifetime(seconds);
+  }
+  ExpectExpired();
+  EXPECT_EQ(4, socket_.attempts);
+}
+
+/* The designation that arrives after that does not matter */
+TEST_F(DDRUpgradeMockTest, LostWhileRefreshing)
+{
+  QueryResult result;
+  Upgrade();
+  Later(100);
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() {
+                      socket_.fail_tls_send = true;
+                      Start(&result);
+                    }),
+                    SetReply(&server_, &designation_)));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(testing::AtMost(2));
+  Lookup();
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  Verify();
+  EXPECT_EQ(2, socket_.attempts);
+  LookupPlain();
+  ExpectLifetime(60);
+  ExpectExpired();
+  EXPECT_EQ(3, socket_.attempts);
+}
+
+TEST_F(DDRUpgradeMockTest, CancelWhileRefreshing)
+{
+  QueryResult result;
+  Upgrade();
+  Later(100);
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() { ares_cancel(channel_); }),
+                    SetReply(&server_, &nodata_)));
+  Start(&result);
+  Process();
+  EXPECT_TRUE(result.done_);
+  Verify();
+  LookupTLS();
+  ExpectLifetime(100);
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  LookupTLS();
+  EXPECT_EQ(1, socket_.attempts);
+}
+#  endif
 
 #endif /* CARES_USE_CRYPTO */
 

@@ -218,8 +218,15 @@ failure does not wait for the discovery of that one.
 .IP
 A query that loses its connection to the service is sent again on another one.
 If that fails as well, or the service can't be reached any more, queries are sent
-in plain text again, including those that were using it.  Discovery starts over
-after \fIares_reinit(3)\fP, \fIares_reinit_after_restore(3)\fP or
+in plain text again, including those that were using it.
+.IP
+The answer is used for as long as its TTL says, but for at least a minute and at
+most an hour.  The first query after that causes the server to be asked again, in
+plain text.  The service is still used meanwhile, and also if there is no answer.
+A server without a service is asked again after an hour.  After a failure it is
+asked again after a minute, and that time doubles with each further failure, up
+to an hour.  Queries do not wait for these later attempts.  Everything starts
+over after \fIares_reinit(3)\fP, \fIares_reinit_after_restore(3)\fP or
 \fIares_set_tls_cadata(3)\fP.
 .IP
 Somebody who can tamper with the plaintext answers can also prevent the use of

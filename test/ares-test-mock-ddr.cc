@@ -193,6 +193,37 @@ void DDRMockTest::Lookup()
   EXPECT_EQ(0, result.timeouts_);
 }
 
+#ifndef CARES_SYMBOL_HIDING
+void DDRMockTest::Later(int seconds)
+{
+  ares_server_t *server =
+    static_cast<ares_server_t *>(ares_slist_first_val(channel_->servers));
+  ares_timeval_t now;
+  ares_tvnow(&now);
+  now.sec += seconds;
+  ares_ddr_discover(server, &now);
+}
+
+/* There is some time to spare as the test itself takes a while, too */
+void DDRMockTest::ExpectLifetime(int seconds)
+{
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(testing::AtMost(1));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(0);
+  Later(seconds - 20);
+  Lookup();
+  testing::Mock::VerifyAndClearExpectations(&server_);
+  Later(seconds);
+}
+
+void DDRMockTest::ExpectExpired()
+{
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(testing::AtMost(1));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  Lookup();
+  testing::Mock::VerifyAndClearExpectations(&server_);
+}
+#endif
+
 void DDRMockTest::ProcessServers()
 {
   for (;;) {
@@ -287,8 +318,9 @@ TEST_F(DDRMockTest, NoDiscoveryWithoutTLSSupport)
 
 /* DNS over TLS at the loopback address, or an alias if the port is 0 */
 struct DNSDesignationRR : public DNSRR {
-  DNSDesignationRR(const std::string &name, const std::string &target, int port)
-    : DNSRR(name, static_cast<ares_dns_rec_type_t>(ARES_REC_TYPE_SVCB), 100),
+  DNSDesignationRR(const std::string &name, const std::string &target, int port,
+                   int ttl)
+    : DNSRR(name, static_cast<ares_dns_rec_type_t>(ARES_REC_TYPE_SVCB), ttl),
       target_(target), port_(port)
   {
   }
@@ -330,12 +362,12 @@ private:
 };
 
 void SetDesignation(DNSPacket *rsp, const std::string &name,
-                    const std::string &target, int port)
+                    const std::string &target, int port, int ttl)
 {
   rsp->set_response()
     .set_aa()
     .add_question(new DNSQuestion(name, ARES_REC_TYPE_SVCB))
-    .add_answer(new DNSDesignationRR(name, target, port));
+    .add_answer(new DNSDesignationRR(name, target, port, ttl));
 }
 
 class DDRFamilyMockTest : public DDRMockTest,
@@ -947,6 +979,105 @@ TEST_F(DDRMockTest, DiscoverAgainAfterOutOfMemory)
     EXPECT_LT(attempts, socket_.attempts);
   }
 }
+
+#  ifndef CARES_SYMBOL_HIDING
+/* The server is asked again after an hour.  The query that causes it does not
+ * wait this time. */
+TEST_F(DDRMockTest, NoDesignationExpires)
+{
+  DNSPacket nxdomain;
+  DNSPacket other;
+  nxdomain.set_response().set_rcode(NXDOMAIN).add_question(
+    new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
+  SetDesignation(&other, kDiscovery, "dot.test", 8443);
+  for (const DNSPacket *reply : { &nodata_, &nxdomain, &other }) {
+    ON_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+      .WillByDefault(SetReply(&server_, reply));
+    Lookup();
+    ExpectLifetime(3600);
+    {
+      InSequence seq;
+      EXPECT_CALL(server_, OnRequest("name.test", T_A));
+      EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    }
+    Lookup();
+    ExpectLifetime(3600);
+    ExpectExpired();
+    EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  }
+  EXPECT_EQ(0, socket_.attempts);
+}
+
+/* The time to the next attempt doubles up to an hour.  It starts over after an
+ * answer and after a reset. */
+TEST_F(DDRMockTest, BackOff)
+{
+  DNSPacket refused;
+  refused.set_response().set_rcode(REFUSED).add_question(
+    new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
+  ON_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillByDefault(SetReply(&server_, &refused));
+  for (int seconds : { 60, 120, 240, 480, 960, 1920, 3600, 3600 }) {
+    EXPECT_CALL(server_, OnRequest("name.test", T_A));
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+    Lookup();
+    ExpectLifetime(seconds);
+  }
+
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(testing::AnyNumber());
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReply(&server_, &nodata_));
+  Lookup();
+  ExpectLifetime(3600);
+  ExpectExpired();
+  ExpectLifetime(60);
+  ExpectExpired();
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  Lookup();
+  ExpectLifetime(60);
+  ExpectExpired();
+  EXPECT_EQ(0, states_.failed);
+}
+
+/* What was known before the reset does not matter: the server is asked again
+ * and the query waits */
+TEST_F(DDRMockTest, CancelAfterReset)
+{
+  QueryResult result;
+  Lookup();
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  Start(&result);
+  ares_cancel(channel_);
+  EXPECT_EQ(ARES_ECANCELLED, result.status_);
+
+  /* The server gets what was cancelled as well */
+  InSequence seq;
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(2);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+}
+
+/* The next query asks again, and does not wait either */
+TEST_F(DDRMockTest, CancelWhileDiscoveringAgain)
+{
+  QueryResult result;
+  Lookup();
+  Later(3600);
+  Start(&result);
+  EXPECT_EQ(2, ares_queue_active_queries(channel_));
+  ares_cancel(channel_);
+  EXPECT_EQ(ARES_ECANCELLED, result.status_);
+
+  /* The server gets what was cancelled as well */
+  InSequence seq;
+  for (int i = 0; i < 2; i++) {
+    EXPECT_CALL(server_, OnRequest("name.test", T_A));
+    EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  }
+  Later(3600);
+  Lookup();
+}
+#  endif
 
 /* The discovery of a removed server ends, the query moves on at once */
 TEST_F(DDRTwoServersMockTest, RemoveServerWhileDiscovering)

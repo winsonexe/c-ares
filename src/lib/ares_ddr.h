@@ -45,7 +45,8 @@ struct ares_query;
  */
 ares_bool_t ares_ddr_applies(const ares_server_t *server);
 
-/*! Ask for discovery of a server, if there was none since the last reset.  The
+/*! Ask for discovery of a server, if there was none since the last reset or its
+ *  result has expired.  A service that is in use is still used meanwhile.  The
  *  discovery is only noted here, ares_ddr_send_pending() sends it.
  *
  *  \param[in] server  Server in the channel that a query is meant for
@@ -87,7 +88,7 @@ void ares_ddr_send_pending(ares_channel_t *channel);
 
 /*! Drop the discoveries that have no result yet.  Their queries are cancelled
  *  like any other.  One that is started meanwhile causes another discovery
- *  instead of waiting for these.
+ *  instead of waiting for these.  A service that is in use stays in use.
  *
  *  \param[in] channel  Initialized ares channel
  */

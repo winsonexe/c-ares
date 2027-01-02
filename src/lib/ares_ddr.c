@@ -29,8 +29,10 @@
 /* A query that was not sent yet waits for the discovery of its server, until
  * that makes the server ACTIVE or NONE or takes too long.  Per server:
  *
- *   IDLE         Nothing is known.  The next query for the server asks for
- *                discovery, which makes it QUEUED.
+ *   NONE         No service is known, and queries are sent in plain text.  The
+ *                next query makes it QUEUED if there was no result yet, which
+ *                is the only discovery that queries wait for.  Otherwise the
+ *                first query after the result expired does.
  *   QUEUED       ares_ddr_send_pending() is about to send a question, which
  *                makes it DISCOVERING.
  *   DISCOVERING  The question, or that for the target of an alias, is
@@ -45,22 +47,29 @@
  *   ACTIVE       Queries to the server are sent to the service.  A query that
  *                loses its connection is sent again on another one, once.  If
  *                that is lost too, can't be opened or doesn't complete the
- *                handshake in time, the service makes it NONE.
- *   NONE         Queries are sent in plain text until the next reset: there is
- *                no usable designation, discovery failed or the service did.
+ *                handshake in time, the service makes it NONE.  The first query
+ *                after the designation expired makes it STALE.
+ *   STALE        Like ACTIVE, and ares_ddr_send_pending() is about to send a
+ *                question, which makes it REFRESHING.
+ *   REFRESHING   Like ACTIVE, and the question is outstanding.  The answer
+ *                makes it ACTIVE, without another confirmation, or NONE.  If
+ *                there is no answer the designation is kept for some time, and
+ *                it is ACTIVE too.
  *
- * A reset makes it IDLE, and so does ares_cancel() or a question that ends
- * because of a lack of memory.  Queries that were waiting are sent then, no
- * query waits a second time.  The connections to the service are ordinary
- * ones of the server with ARES_CONN_FLAG_DESIGNATED. */
+ * A reset makes it NONE without a result.  After ares_cancel() or a question
+ * that ends because of a lack of memory it is ACTIVE or NONE as before, and the
+ * next query asks again.  Queries that were waiting are sent then, no query
+ * waits a second time.  The connections to the service are ordinary ones of the
+ * server with ARES_CONN_FLAG_DESIGNATED. */
 typedef enum {
-  DDR_STATE_IDLE = 0,
+  DDR_STATE_NONE = 0,
   DDR_STATE_QUEUED,
   DDR_STATE_DISCOVERING,
   DDR_STATE_CANDIDATE,
   DDR_STATE_CONFIRMING,
   DDR_STATE_ACTIVE,
-  DDR_STATE_NONE
+  DDR_STATE_STALE,
+  DDR_STATE_REFRESHING
 } ddr_state_t;
 
 /* One question, owned by the callback of its query */
@@ -73,17 +82,20 @@ typedef struct {
 
 struct ares_ddr_server {
   ddr_state_t     state;
-  /* Question that decides the next state, set only while DISCOVERING or
-   * CONFIRMING.  One that was outstanding at a reset still ends, but its result
-   * is ignored. */
+  /* Question that decides the next state, set only while DISCOVERING,
+   * CONFIRMING or REFRESHING.  One that was outstanding at a reset or when the
+   * service failed still ends, but its result is ignored. */
   ddr_question_t *pending;
-  /* Target of an alias to ask for, set only while QUEUED.  NULL to ask for
-   * DDR_NAME. */
+  /* Target of an alias to ask for, set only while QUEUED or STALE.  NULL to ask
+   * for DDR_NAME. */
   char           *alias;
   /* Number of AliasMode redirects followed */
   size_t          aliases;
   /* Number of times the server did not answer */
   size_t          failures;
+  /* When the first of the records that the discovery got so far expires, 0 if
+   * there is none */
+  ares_timeval_t  records_expire;
   /* Connection to the service that new queries use, unless it was retired.
    * NULL if there is none. */
   ares_conn_t    *conn;
@@ -91,8 +103,13 @@ struct ares_ddr_server {
    * have no connection.  They are in channel->queries_by_timeout as well, and
    * are sent once their timeout is reached. */
   ares_llist_t   *waiting;
-  /* No query waits any longer than this */
+  /* No query waits any longer than this, which is 0 unless it is the first
+   * discovery since a reset */
   ares_timeval_t  wait_until;
+  /* When to ask again while ACTIVE or NONE, 0 if there was no result yet */
+  ares_timeval_t  expires;
+  /* Seconds until then if the last result was a failure, otherwise 0 */
+  unsigned int    backoff;
 };
 
 /* RFC 9462 section 4 */
@@ -108,6 +125,14 @@ struct ares_ddr_server {
 #define DDR_MAX_RECORDS 64
 /* Bound the delay caused by a server that ignores the question, in ms */
 #define DDR_MAX_WAIT 2000
+/* Bound the TTL of a designation, in seconds */
+#define DDR_MIN_TTL 60
+#define DDR_MAX_TTL 3600
+/* Lifetime of the answer that there is no designation, in seconds */
+#define DDR_NEGATIVE_TTL 3600
+/* Time to the next attempt after a failure, in seconds.  Doubles each time. */
+#define DDR_MIN_BACKOFF 60
+#define DDR_MAX_BACKOFF 3600
 
 /* RFC 9460 section 7.3: an address RRset overrides hints of its family.
  * RFC 9462 section 4: only upgrade at the original resolver address. */
@@ -413,9 +438,11 @@ static void ddr_timeouts_changed(const ares_channel_t *channel)
  * are sent when the requeue list is drained, or else with the timeouts.  This
  * goes backwards to keep their order, as each is inserted in front of those
  * with the same timeout. */
-static void ddr_end_waits(const ares_ddr_server_t *ddr)
+static void ddr_end_waits(ares_ddr_server_t *ddr)
 {
   ares_llist_node_t *node;
+
+  memset(&ddr->wait_until, 0, sizeof(ddr->wait_until));
 
   for (node = ares_llist_node_last(ddr->waiting); node != NULL;
        node = ares_llist_node_prev(node)) {
@@ -425,6 +452,45 @@ static void ddr_end_waits(const ares_ddr_server_t *ddr)
     query->timeout.usec = 1;
     ares_slist_node_reinsert(query->node_queries_by_timeout);
   }
+}
+
+/* Whether queries are sent to the service */
+static ares_bool_t ddr_active(const ares_ddr_server_t *ddr)
+{
+  return ddr->state == DDR_STATE_ACTIVE || ddr->state == DDR_STATE_STALE ||
+             ddr->state == DDR_STATE_REFRESHING
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+static void ddr_in_seconds(ares_timeval_t *when, unsigned int seconds)
+{
+  ares_tvnow(when);
+  ares_timeval_add(when, (size_t)seconds * 1000);
+}
+
+/* No other query uses the connection, which is closed when it is idle */
+static void ddr_retire_conn(ares_ddr_server_t *ddr)
+{
+  if (ddr->conn != NULL) {
+    ddr->conn->flags |= ARES_CONN_FLAG_NONEW;
+    ddr->conn         = NULL;
+  }
+}
+
+static void ddr_back_off(ares_ddr_server_t *ddr)
+{
+  ddr->backoff = ddr->backoff == 0 ? DDR_MIN_BACKOFF : ddr->backoff * 2;
+  if (ddr->backoff > DDR_MAX_BACKOFF) {
+    ddr->backoff = DDR_MAX_BACKOFF;
+  }
+  ddr_in_seconds(&ddr->expires, ddr->backoff);
+}
+
+/* Have ares_ddr_send_pending() ask another question */
+static void ddr_queue(ares_ddr_server_t *ddr)
+{
+  ddr->state = ddr_active(ddr) ? DDR_STATE_STALE : DDR_STATE_QUEUED;
 }
 
 /* Discovery ended with this state, or was given up.  This leaves the connection
@@ -438,8 +504,65 @@ static void ddr_finish(ares_ddr_server_t *ddr, ddr_state_t state)
   ddr->pending  = NULL;
   ddr->state    = state;
   if (state != DDR_STATE_CANDIDATE) {
+    memset(&ddr->records_expire, 0, sizeof(ddr->records_expire));
     ddr_end_waits(ddr);
   }
+}
+
+/* The server can't be discovered or its service can't be used */
+static void ddr_failed(ares_ddr_server_t *ddr)
+{
+  ddr_finish(ddr, DDR_STATE_NONE);
+  ddr_retire_conn(ddr);
+  ddr_back_off(ddr);
+}
+
+/* Forget a discovery that has no result yet.  The next query asks again, as
+ * what was known before has expired. */
+static void ddr_abandon(ares_ddr_server_t *ddr)
+{
+  ddr_finish(ddr, ddr_active(ddr) ? DDR_STATE_ACTIVE : DDR_STATE_NONE);
+}
+
+/* Each record counts from when it was received, including the time it takes to
+ * follow the next alias and to confirm the service (RFC 9460 section 2.4.2) */
+static void ddr_limit_lifetime(ares_ddr_server_t *ddr, unsigned int ttl)
+{
+  ares_timeval_t expires;
+
+  if (ttl < DDR_MIN_TTL) {
+    ttl = DDR_MIN_TTL;
+  } else if (ttl > DDR_MAX_TTL) {
+    ttl = DDR_MAX_TTL;
+  }
+  ddr_in_seconds(&expires, ttl);
+  if (ddr->records_expire.sec == 0 ||
+      ares_timedout(&ddr->records_expire, &expires)) {
+    ddr->records_expire = expires;
+  }
+}
+
+/* What an answer says about the service of the server.  Other than success
+ * means that it says nothing. */
+static ares_status_t ddr_evaluate(const ares_dns_record_t *rec,
+                                  const struct ares_addr  *addr,
+                                  ares_bool_t *usable, unsigned int *ttl,
+                                  const char **alias)
+{
+  ares_dns_rcode_t rcode = ares_dns_record_get_rcode(rec);
+
+  /* With ARES_FLAG_IGNTC or ARES_FLAG_NOCHECKRESP this may be a truncated or an
+   * error response */
+  if (ares_dns_record_get_flags(rec) & ARES_FLAG_TC) {
+    return ARES_EBADRESP;
+  }
+  if (rcode == ARES_RCODE_NXDOMAIN) {
+    return ARES_SUCCESS;
+  }
+  if (rcode != ARES_RCODE_NOERROR) {
+    return ARES_EBADRESP;
+  }
+  return ares_ddr_select(rec, addr, usable, ttl, alias);
 }
 
 /* This runs as the callback of a query, so it must not send another one.  It
@@ -452,7 +575,7 @@ static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
   ares_ddr_server_t *ddr      = NULL;
   const char        *alias    = NULL;
   ares_bool_t        usable   = ARES_FALSE;
-  unsigned int       ttl;
+  unsigned int       ttl      = 0;
 
   (void)timeouts;
 
@@ -473,28 +596,31 @@ static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
     /* The connection was verified before it carried the answer, whatever that
      * is */
     if (rec != NULL) {
-      ddr_finish(ddr, DDR_STATE_ACTIVE);
-      return;
+      status = ARES_SUCCESS;
+      usable = ARES_TRUE;
     }
     goto done;
   }
 
-  /* With ARES_FLAG_IGNTC or ARES_FLAG_NOCHECKRESP this may be a truncated or an
-   * error response */
-  if (status == ARES_SUCCESS &&
-      !(ares_dns_record_get_flags(rec) & ARES_FLAG_TC) &&
-      ares_dns_record_get_rcode(rec) == ARES_RCODE_NOERROR) {
-    status = ares_ddr_select(rec, &server->addr, &usable, &ttl, &alias);
+  if (status == ARES_SUCCESS) {
+    status = ddr_evaluate(rec, &server->addr, &usable, &ttl, &alias);
   }
 
-  if (alias != NULL && ddr->aliases < DDR_MAX_ALIASES) {
-    ddr->alias = ares_strdup(alias);
-    if (ddr->alias != NULL) {
-      ddr->aliases++;
-      ddr->state = DDR_STATE_QUEUED;
-      return;
+  if (usable || alias != NULL) {
+    ddr_limit_lifetime(ddr, ttl);
+  }
+
+  if (alias != NULL) {
+    status = ARES_EBADRESP;
+    if (ddr->aliases < DDR_MAX_ALIASES) {
+      ddr->alias = ares_strdup(alias);
+      if (ddr->alias != NULL) {
+        ddr->aliases++;
+        ddr_queue(ddr);
+        return;
+      }
+      status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
     }
-    status = ARES_ENOMEM; /* LCOV_EXCL_LINE: OutOfMemory */
   }
 
   /* No answer, start over.  An error response is an answer. */
@@ -503,16 +629,33 @@ static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
     if (ddr->failures < DDR_MAX_TRIES &&
         ddr->failures < server->channel->tries) {
       ddr->aliases = 0;
-      ddr->state   = DDR_STATE_QUEUED;
+      memset(&ddr->records_expire, 0, sizeof(ddr->records_expire));
+      ddr_queue(ddr);
       return;
     }
   }
 
 done:
   if (status == ARES_ENOMEM) {
-    ddr_finish(ddr, DDR_STATE_IDLE);
+    ddr_abandon(ddr);
+  } else if (usable && ddr->state == DDR_STATE_DISCOVERING) {
+    ddr_finish(ddr, DDR_STATE_CANDIDATE);
+  } else if (usable) {
+    /* Confirmed just now or before, as another designation can only be for the
+     * service that is in use */
+    ddr->expires = ddr->records_expire;
+    ddr->backoff = 0;
+    ddr_finish(ddr, DDR_STATE_ACTIVE);
+  } else if (status == ARES_SUCCESS) {
+    ddr_finish(ddr, DDR_STATE_NONE);
+    ddr_retire_conn(ddr);
+    ddr_in_seconds(&ddr->expires, DDR_NEGATIVE_TTL);
+    ddr->backoff = 0;
+  } else if (ddr->state == DDR_STATE_REFRESHING) {
+    ddr_finish(ddr, DDR_STATE_ACTIVE);
+    ddr_back_off(ddr);
   } else {
-    ddr_finish(ddr, usable ? DDR_STATE_CANDIDATE : DDR_STATE_NONE);
+    ddr_failed(ddr);
   }
 }
 
@@ -527,7 +670,7 @@ static void ddr_ask(ares_server_t *server)
 
   if (question == NULL) {
     /* LCOV_EXCL_START: OutOfMemory */
-    ddr_finish(ddr, DDR_STATE_IDLE);
+    ddr_abandon(ddr);
     return;
     /* LCOV_EXCL_STOP */
   }
@@ -540,7 +683,7 @@ static void ddr_ask(ares_server_t *server)
   if (ddr->state == DDR_STATE_CANDIDATE) {
     ddr->state = DDR_STATE_CONFIRMING;
   } else {
-    ddr->state = DDR_STATE_DISCOVERING;
+    ddr->state = ddr_active(ddr) ? DDR_STATE_REFRESHING : DDR_STATE_DISCOVERING;
     if (channel->flags & ARES_FLAG_EDNS) {
       ednspsz = channel->ednspsz;
     }
@@ -583,18 +726,21 @@ ares_bool_t ares_ddr_discover(ares_server_t *server, const ares_timeval_t *now)
     server->ddr = ddr;
   }
 
-  if (ddr->state == DDR_STATE_IDLE) {
-    size_t wait = ares_metrics_server_timeout(server, now);
-
-    ddr->state      = DDR_STATE_QUEUED;
-    ddr->wait_until = *now;
-    ares_timeval_add(&ddr->wait_until,
-                     wait < DDR_MAX_WAIT ? wait : DDR_MAX_WAIT);
+  if (ddr->state == DDR_STATE_ACTIVE && ares_timedout(now, &ddr->expires)) {
+    ddr->state = DDR_STATE_STALE;
+  } else if (ddr->state == DDR_STATE_NONE &&
+             ares_timedout(now, &ddr->expires)) {
+    ddr->state = DDR_STATE_QUEUED;
+    if (ddr->expires.sec == 0) {
+      size_t wait     = ares_metrics_server_timeout(server, now);
+      ddr->wait_until = *now;
+      ares_timeval_add(&ddr->wait_until,
+                       wait < DDR_MAX_WAIT ? wait : DDR_MAX_WAIT);
+    }
   }
 
-  return ddr->state != DDR_STATE_ACTIVE && ddr->state != DDR_STATE_NONE
-           ? ARES_TRUE
-           : ARES_FALSE;
+  return !ddr_active(ddr) && ddr->state != DDR_STATE_NONE ? ARES_TRUE
+                                                          : ARES_FALSE;
 }
 
 ares_bool_t ares_ddr_hold(ares_server_t *server, ares_query_t *query,
@@ -663,7 +809,8 @@ static ares_server_t *ddr_queued_server(const ares_channel_t *channel)
        node = ares_slist_node_next(node)) {
     ares_server_t *server = ares_slist_node_val(node);
     if (server->ddr != NULL && (server->ddr->state == DDR_STATE_QUEUED ||
-                                server->ddr->state == DDR_STATE_CANDIDATE)) {
+                                server->ddr->state == DDR_STATE_CANDIDATE ||
+                                server->ddr->state == DDR_STATE_STALE)) {
       return server;
     }
   }
@@ -695,19 +842,9 @@ void ares_ddr_cancel_pending(ares_channel_t *channel)
   for (node = ares_slist_node_first(channel->servers); node != NULL;
        node = ares_slist_node_next(node)) {
     ares_ddr_server_t *ddr = ((ares_server_t *)ares_slist_node_val(node))->ddr;
-    if (ddr != NULL && ddr->state != DDR_STATE_ACTIVE &&
-        ddr->state != DDR_STATE_NONE) {
-      ddr_finish(ddr, DDR_STATE_IDLE);
+    if (ddr != NULL) {
+      ddr_abandon(ddr);
     }
-  }
-}
-
-/* No other query uses the connection, which is closed when it is idle */
-static void ddr_retire_conn(ares_ddr_server_t *ddr)
-{
-  if (ddr->conn != NULL) {
-    ddr->conn->flags |= ARES_CONN_FLAG_NONEW;
-    ddr->conn         = NULL;
   }
 }
 
@@ -720,7 +857,9 @@ void ares_ddr_reset_all(ares_channel_t *channel)
        node = ares_slist_node_next(node)) {
     ares_server_t *server = ares_slist_node_val(node);
     if (server->ddr != NULL) {
-      ddr_finish(server->ddr, DDR_STATE_IDLE);
+      ddr_finish(server->ddr, DDR_STATE_NONE);
+      server->ddr->backoff = 0;
+      memset(&server->ddr->expires, 0, sizeof(server->ddr->expires));
       ddr_retire_conn(server->ddr);
       changed = ARES_TRUE;
     }
@@ -768,14 +907,14 @@ unsigned short ares_ddr_port(const ares_server_t *server,
   if (ddr == NULL) {
     return 0;
   }
-  if (ddr->state == DDR_STATE_ACTIVE) {
-    return DDR_DOT_PORT;
+  /* The server is asked in plain text.  Only the confirmation uses a service
+   * that is not confirmed yet. */
+  if (query->callback == ddr_result) {
+    return ddr->state == DDR_STATE_CONFIRMING && query->arg == ddr->pending
+             ? DDR_DOT_PORT
+             : 0;
   }
-  /* Only the confirmation uses a service that is not confirmed yet */
-  return ddr->state == DDR_STATE_CONFIRMING && query->callback == ddr_result &&
-             query->arg == ddr->pending
-           ? DDR_DOT_PORT
-           : 0;
+  return ddr_active(ddr) ? DDR_DOT_PORT : 0;
 }
 
 ares_conn_t *ares_ddr_connection(const ares_server_t *server)
@@ -799,7 +938,7 @@ void ares_ddr_conn_opened(ares_conn_t *conn)
    * only used by the query it was opened for.  The reset can be because of new
    * CA certificates, and this connection was not in the list of the server yet
    * when the others were marked. */
-  if ((ddr->state != DDR_STATE_CONFIRMING && ddr->state != DDR_STATE_ACTIVE) ||
+  if ((ddr->state != DDR_STATE_CONFIRMING && !ddr_active(ddr)) ||
       ares_ddr_connection(server) != NULL) {
     conn->flags |= ARES_CONN_FLAG_NONEW | ARES_CONN_FLAG_NOSESSION;
     return;
@@ -825,8 +964,8 @@ ares_bool_t ares_ddr_open_failed(ares_server_t *server, unsigned short port,
   }
 
   /* A failed confirmation is up to ddr_result() */
-  if (server->ddr->state == DDR_STATE_ACTIVE) {
-    server->ddr->state = DDR_STATE_NONE;
+  if (ddr_active(server->ddr)) {
+    ddr_failed(server->ddr);
   }
   return ARES_TRUE;
 }
@@ -841,8 +980,8 @@ ares_bool_t ares_ddr_handshake_timeout(const ares_conn_t *conn)
   }
 
   /* One that was replaced or reset says nothing about the current one */
-  if (ddr != NULL && ddr->conn == conn && ddr->state == DDR_STATE_ACTIVE) {
-    ddr->state = DDR_STATE_NONE;
+  if (ddr != NULL && ddr->conn == conn && ddr_active(ddr)) {
+    ddr_failed(ddr);
   }
   return ARES_TRUE;
 }
@@ -856,7 +995,7 @@ ares_bool_t ares_ddr_retry_counts(const ares_conn_t *conn, ares_query_t *query)
   }
 
   /* The next attempt is in plain text */
-  if (ddr == NULL || ddr->state != DDR_STATE_ACTIVE) {
+  if (ddr == NULL || !ddr_active(ddr)) {
     return ARES_FALSE;
   }
 
@@ -871,7 +1010,6 @@ ares_bool_t ares_ddr_retry_counts(const ares_conn_t *conn, ares_query_t *query)
   }
 
   /* Another query from the same connection may have opened the next one */
-  ddr->state = DDR_STATE_NONE;
-  ddr_retire_conn(ddr);
+  ddr_failed(ddr);
   return ARES_FALSE;
 }

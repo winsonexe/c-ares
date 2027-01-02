@@ -108,6 +108,16 @@ public:
    * before c-ares reads, so it handles the answers together */
   void ProcessTogether();
 
+#ifndef CARES_SYMBOL_HIDING
+  /* Have the first server notice what a query at that time would */
+  void Later(int seconds);
+  /* What is known about the first server is used for that long.  The next query
+   * is one that comes after that. */
+  void ExpectLifetime(int seconds);
+  /* ... and asks the server again */
+  void ExpectExpired();
+#endif
+
 protected:
   struct ServerStates {
     int good;
@@ -131,7 +141,7 @@ private:
 /* A response with a designation: DNS over TLS at the loopback address, or an
  * alias if the port is 0 */
 void SetDesignation(DNSPacket *rsp, const std::string &name,
-                    const std::string &target, int port);
+                    const std::string &target, int port, int ttl = 100);
 
 }  // namespace test
 }  // namespace ares

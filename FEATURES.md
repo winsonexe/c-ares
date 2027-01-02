@@ -245,7 +245,13 @@ service has been verified.  A query that is sent to another server after a
 failure does not wait for the discovery of that one.  A query that loses its
 connection to the service is sent again on another one, which also covers a
 server that closes idle connections.  If that fails too, queries are sent in
-plain text again.  Then discovery only starts over when the channel is
+plain text again.
+
+What was discovered is kept for its TTL, limited to between one minute and one
+hour.  The next query after that has the server asked again while the service is
+still used.  A server without a usable service is asked again after an hour, and
+one where the discovery or the service failed after a time that starts at one
+minute and doubles up to an hour.  Discovery starts over when the channel is
 reinitialized, with `ares_reinit()` for example, or gets other CA certificates.
 
 This protects against somebody who only listens.  Somebody who can change the
