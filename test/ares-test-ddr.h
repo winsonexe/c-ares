@@ -47,12 +47,6 @@ class DDRSocket {
 public:
   DDRSocket();
 
-  /* Whether there is a connection to a DNS over TLS service */
-  bool TLSOpen() const
-  {
-    return !tls_.empty();
-  }
-
   void Install(ares_channel_t *channel)
   {
     ares_set_socket_functions(channel, &funcs_, this);
@@ -96,13 +90,20 @@ public:
   explicit DDRMockTest(int count = 1,
                        int flags = ARES_FLAG_DNS_DDR | ARES_FLAG_EDNS,
                        int tries = 1, int family = AF_INET,
-                       unsigned int cache_ttl = 0);
+                       unsigned int cache_ttl = 0, int timeout = 1000);
   ~DDRMockTest();
 
   void Start(QueryResult *result);
+  /* The same after a query that cancels both when it is answered.  That was
+   * waiting when the discovery started over, so it is sent right behind the
+   * new question. */
+  void StartAfterCanceller(QueryResult *result);
   void Lookup();
   /* The servers answer all that was sent */
   void ProcessServers();
+  /* One call of ares_process(), with what is ready within that time.  Returns
+   * whether something was. */
+  bool ProcessChannel(int usec);
   /* One step of Process(), except that the servers answer all that was sent
    * before c-ares reads, so it handles the answers together */
   void ProcessTogether();
@@ -121,7 +122,8 @@ protected:
 
 private:
   static struct ares_options *FillOptions(struct ares_options *opts, int flags,
-                                          int tries, unsigned int cache_ttl);
+                                          int tries, unsigned int cache_ttl,
+                                          int timeout);
 
   struct ares_options opts_;
 };

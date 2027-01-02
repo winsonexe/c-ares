@@ -26,9 +26,10 @@
 
 #include "ares_private.h"
 
-/* Discovery runs in the background, no query waits for it.  Per server:
+/* A query that was not sent yet waits for the discovery of its server, until
+ * that makes the server ACTIVE or NONE or takes too long.  Per server:
  *
- *   IDLE         Nothing is known.  The next query sent to the server asks for
+ *   IDLE         Nothing is known.  The next query for the server asks for
  *                discovery, which makes it QUEUED.
  *   QUEUED       ares_ddr_send_pending() is about to send a question, which
  *                makes it DISCOVERING.
@@ -48,9 +49,10 @@
  *   NONE         Queries are sent in plain text until the next reset: there is
  *                no usable designation, discovery failed or the service did.
  *
- * A reset makes it IDLE, and so does a question that is cancelled, sent or not,
- * or that ends because of a lack of memory.  The connections to the service are
- * ordinary ones of the server with ARES_CONN_FLAG_DESIGNATED. */
+ * A reset makes it IDLE, and so does ares_cancel() or a question that ends
+ * because of a lack of memory.  Queries that were waiting are sent then, no
+ * query waits a second time.  The connections to the service are ordinary
+ * ones of the server with ARES_CONN_FLAG_DESIGNATED. */
 typedef enum {
   DDR_STATE_IDLE = 0,
   DDR_STATE_QUEUED,
@@ -85,6 +87,12 @@ struct ares_ddr_server {
   /* Connection to the service that new queries use, unless it was retired.
    * NULL if there is none. */
   ares_conn_t    *conn;
+  /* Queries that wait for the discovery, linked by node_queries_to_conn as they
+   * have no connection.  They are in channel->queries_by_timeout as well, and
+   * are sent once their timeout is reached. */
+  ares_llist_t   *waiting;
+  /* No query waits any longer than this */
+  ares_timeval_t  wait_until;
 };
 
 /* RFC 9462 section 4 */
@@ -98,6 +106,8 @@ struct ares_ddr_server {
 #define DDR_DOT_PORT 853
 /* Bound the work of following CNAMEs and matching Additional records. */
 #define DDR_MAX_RECORDS 64
+/* Bound the delay caused by a server that ignores the question, in ms */
+#define DDR_MAX_WAIT 2000
 
 /* RFC 9460 section 7.3: an address RRset overrides hints of its family.
  * RFC 9462 section 4: only upgrade at the original resolver address. */
@@ -385,8 +395,40 @@ static ares_bool_t ddr_enabled(const ares_channel_t *channel)
 #endif
 }
 
+ares_bool_t ares_ddr_applies(const ares_server_t *server)
+{
+  return ddr_enabled(server->channel) && !server->tls.use_tls ? ARES_TRUE
+                                                              : ARES_FALSE;
+}
+
+/* Have the event loop look at the timeouts again */
+static void ddr_timeouts_changed(const ares_channel_t *channel)
+{
+  if (channel->query_enqueue_cb) {
+    channel->query_enqueue_cb(channel->query_enqueue_cb_data);
+  }
+}
+
+/* End the wait of all queries that wait for the discovery of a server.  They
+ * are sent when the requeue list is drained, or else with the timeouts.  This
+ * goes backwards to keep their order, as each is inserted in front of those
+ * with the same timeout. */
+static void ddr_end_waits(const ares_ddr_server_t *ddr)
+{
+  ares_llist_node_t *node;
+
+  for (node = ares_llist_node_last(ddr->waiting); node != NULL;
+       node = ares_llist_node_prev(node)) {
+    ares_query_t *query = ares_llist_node_val(node);
+    /* Zero would stand for a query that did not wait yet */
+    query->timeout.sec  = 0;
+    query->timeout.usec = 1;
+    ares_slist_node_reinsert(query->node_queries_by_timeout);
+  }
+}
+
 /* Discovery ended with this state, or was given up.  This leaves the connection
- * alone. */
+ * alone.  Queries keep waiting for the confirmation of a service. */
 static void ddr_finish(ares_ddr_server_t *ddr, ddr_state_t state)
 {
   ares_free(ddr->alias);
@@ -395,6 +437,9 @@ static void ddr_finish(ares_ddr_server_t *ddr, ddr_state_t state)
   ddr->failures = 0;
   ddr->pending  = NULL;
   ddr->state    = state;
+  if (state != DDR_STATE_CANDIDATE) {
+    ddr_end_waits(ddr);
+  }
 }
 
 /* This runs as the callback of a query, so it must not send another one.  It
@@ -464,7 +509,7 @@ static void ddr_result(void *arg, ares_status_t status, size_t timeouts,
   }
 
 done:
-  if (status == ARES_ECANCELLED || status == ARES_ENOMEM) {
+  if (status == ARES_ENOMEM) {
     ddr_finish(ddr, DDR_STATE_IDLE);
   } else {
     ddr_finish(ddr, usable ? DDR_STATE_CANDIDATE : DDR_STATE_NONE);
@@ -522,22 +567,92 @@ static void ddr_ask(ares_server_t *server)
   ares_dns_record_destroy(dnsrec);
 }
 
-void ares_ddr_query_start(ares_server_t *server)
+ares_bool_t ares_ddr_discover(ares_server_t *server, const ares_timeval_t *now)
 {
-  if (!ddr_enabled(server->channel) || server->tls.use_tls) {
-    return;
+  ares_ddr_server_t *ddr = server->ddr;
+
+  if (!ares_ddr_applies(server)) {
+    return ARES_FALSE;
   }
 
-  if (server->ddr == NULL) {
-    server->ddr = ares_malloc_zero(sizeof(*server->ddr));
-    if (server->ddr == NULL) {
-      return; /* LCOV_EXCL_LINE: OutOfMemory */
+  if (ddr == NULL) {
+    ddr = ares_malloc_zero(sizeof(*ddr));
+    if (ddr == NULL) {
+      return ARES_FALSE; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+    server->ddr = ddr;
+  }
+
+  if (ddr->state == DDR_STATE_IDLE) {
+    size_t wait = ares_metrics_server_timeout(server, now);
+
+    ddr->state      = DDR_STATE_QUEUED;
+    ddr->wait_until = *now;
+    ares_timeval_add(&ddr->wait_until,
+                     wait < DDR_MAX_WAIT ? wait : DDR_MAX_WAIT);
+  }
+
+  return ddr->state != DDR_STATE_ACTIVE && ddr->state != DDR_STATE_NONE
+           ? ARES_TRUE
+           : ARES_FALSE;
+}
+
+ares_bool_t ares_ddr_hold(ares_server_t *server, ares_query_t *query,
+                          const ares_timeval_t *now)
+{
+  ares_ddr_server_t *ddr;
+
+  /* Internal queries don't wait, they are not retried either.  A query that was
+   * sent or waited before has a timeout, unless sending it failed. */
+  if (!ares_ddr_discover(server, now) || query->no_retries ||
+      query->try_count != 0 || query->timeout.sec != 0 ||
+      query->timeout.usec != 0 ||
+      ares_timedout(now, &server->ddr->wait_until)) {
+    return ARES_FALSE;
+  }
+
+  ddr = server->ddr;
+  if (ddr->waiting == NULL) {
+    ddr->waiting = ares_llist_create(NULL);
+  }
+  query->timeout              = ddr->wait_until;
+  query->node_queries_to_conn = ares_llist_insert_last(ddr->waiting, query);
+  query->node_queries_by_timeout =
+    ares_slist_insert(server->channel->queries_by_timeout, query);
+  if (query->node_queries_to_conn == NULL ||
+      query->node_queries_by_timeout == NULL) {
+    /* LCOV_EXCL_START: OutOfMemory */
+    ares_llist_node_destroy(query->node_queries_to_conn);
+    ares_slist_node_destroy(query->node_queries_by_timeout);
+    query->node_queries_to_conn    = NULL;
+    query->node_queries_by_timeout = NULL;
+    return ARES_FALSE;
+    /* LCOV_EXCL_STOP */
+  }
+
+  ddr_timeouts_changed(server->channel);
+  return ARES_TRUE;
+}
+
+ares_server_t *ares_ddr_waited_for(const ares_query_t *query)
+{
+  const ares_llist_t *waiting =
+    ares_llist_node_parent(query->node_queries_to_conn);
+  const ares_server_t *first = ares_slist_first_val(query->channel->servers);
+  ares_slist_node_t   *node;
+
+  for (node = ares_slist_node_first(query->channel->servers); node != NULL;
+       node = ares_slist_node_next(node)) {
+    ares_server_t *server = ares_slist_node_val(node);
+    if (server->consec_failures != first->consec_failures) {
+      break;
+    }
+    if (server->ddr != NULL && server->ddr->waiting == waiting) {
+      return server;
     }
   }
 
-  if (server->ddr->state == DDR_STATE_IDLE) {
-    server->ddr->state = DDR_STATE_QUEUED;
-  }
+  return NULL;
 }
 
 static ares_server_t *ddr_queued_server(const ares_channel_t *channel)
@@ -575,10 +690,15 @@ void ares_ddr_send_pending(ares_channel_t *channel)
 
 void ares_ddr_cancel_pending(ares_channel_t *channel)
 {
-  ares_server_t *server;
+  ares_slist_node_t *node;
 
-  while ((server = ddr_queued_server(channel)) != NULL) {
-    ddr_finish(server->ddr, DDR_STATE_IDLE);
+  for (node = ares_slist_node_first(channel->servers); node != NULL;
+       node = ares_slist_node_next(node)) {
+    ares_ddr_server_t *ddr = ((ares_server_t *)ares_slist_node_val(node))->ddr;
+    if (ddr != NULL && ddr->state != DDR_STATE_ACTIVE &&
+        ddr->state != DDR_STATE_NONE) {
+      ddr_finish(ddr, DDR_STATE_IDLE);
+    }
   }
 }
 
@@ -594,6 +714,7 @@ static void ddr_retire_conn(ares_ddr_server_t *ddr)
 void ares_ddr_reset_all(ares_channel_t *channel)
 {
   ares_slist_node_t *node;
+  ares_bool_t        changed = ARES_FALSE;
 
   for (node = ares_slist_node_first(channel->servers); node != NULL;
        node = ares_slist_node_next(node)) {
@@ -601,15 +722,40 @@ void ares_ddr_reset_all(ares_channel_t *channel)
     if (server->ddr != NULL) {
       ddr_finish(server->ddr, DDR_STATE_IDLE);
       ddr_retire_conn(server->ddr);
+      changed = ARES_TRUE;
     }
+  }
+
+  if (changed) {
+    ddr_timeouts_changed(channel);
+  }
+}
+
+void ares_ddr_server_removed(const ares_server_t *server)
+{
+  ares_timeval_t now;
+  ares_query_t  *query;
+
+  if (server->ddr == NULL) {
+    return;
+  }
+
+  ares_tvnow(&now);
+
+  /* Sending one runs application code, which may end others */
+  while ((query = ares_llist_first_val(server->ddr->waiting)) != NULL) {
+    ares_requeue_query(query, &now, ARES_SUCCESS, ARES_FALSE, NULL, NULL);
   }
 }
 
 void ares_ddr_server_destroy(ares_server_t *server)
 {
-  if (server->ddr != NULL) {
-    ares_free(server->ddr->alias);
+  if (server->ddr == NULL) {
+    return;
   }
+
+  ares_llist_destroy(server->ddr->waiting);
+  ares_free(server->ddr->alias);
   ares_free(server->ddr);
   server->ddr = NULL;
 }

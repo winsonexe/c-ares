@@ -110,25 +110,25 @@ public:
     Verify();
   }
 
-  /* The first query is sent in plain text and causes the discovery, which is
-   * followed by the confirmation */
+  /* The first query waits for the discovery and the confirmation, and is then
+   * sent to the service */
   void Upgrade()
   {
     EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
     EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
-    LookupPlain();
+    LookupTLS();
   }
 
   /* The timeout depends on how long the answers took.  This makes it a second
    * or more, enough for another handshake while a query is waiting. */
   void UpgradeSlowly()
   {
-    ON_CALL(server_, OnRequest("name.test", T_A))
+    ON_CALL(Dot(), OnRequest("name.test", T_A))
       .WillByDefault(DoAll(InvokeWithoutArgs([]() { ares_sleep_time(600); }),
-                           SetReply(&server_, &answer_)));
+                           SetReply(&Dot(), &answer_)));
     Upgrade();
-    ON_CALL(server_, OnRequest("name.test", T_A))
-      .WillByDefault(SetReply(&server_, &answer_));
+    ON_CALL(Dot(), OnRequest("name.test", T_A))
+      .WillByDefault(SetReply(&Dot(), &answer_));
   }
 
   /* The service is discovered, but it can't be used */
@@ -219,22 +219,20 @@ public:
   }
 };
 
-/* The service is asked itself before it is used.  That does not change which
- * servers are reported to be configured. */
+/* The service is asked itself before it is used, already for the first query.
+ * That does not change which servers are reported to be configured. */
 TEST_P(DDRUpgradeFamilyMockTest, Upgrade)
 {
   InSequence seq;
   char      *before = ares_get_servers_csv(channel_);
-  EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(2);
   Lookup();
   Lookup();
-  Lookup();
   EXPECT_EQ(1, socket_.attempts);
   EXPECT_TRUE(tls_ctx_->negotiated_dot);
-  EXPECT_EQ(3, states_.good);
+  EXPECT_EQ(2, states_.good);
   EXPECT_EQ(0, states_.failed);
   char *after = ares_get_servers_csv(channel_);
   EXPECT_STREQ(before, after);
@@ -250,9 +248,10 @@ INSTANTIATE_TEST_SUITE_P(AddressFamilies, DDRUpgradeFamilyMockTest,
 TEST_F(DDRUpgradeMockTest, StateCallback)
 {
   Upgrade();
-  EXPECT_EQ(ARES_SERV_STATE_UDP, states_.flags);
-  LookupTLS();
   EXPECT_EQ(ARES_SERV_STATE_TCP, states_.flags);
+  socket_.fail_tls_send = true;
+  LookupPlain();
+  EXPECT_EQ(ARES_SERV_STATE_UDP, states_.flags);
 }
 
 /* What counts is that the service answers, not what.  It is only asked once. */
@@ -272,20 +271,19 @@ TEST_F(DDRUpgradeMockTest, AnyAnswerConfirms)
   EXPECT_EQ(0, states_.failed);
 }
 
-TEST_F(DDRUpgradeMockTest, PlainWhileConfirming)
+/* A query that is started meanwhile waits as well */
+TEST_F(DDRUpgradeMockTest, QueryWhileConfirming)
 {
   QueryResult result;
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(0);
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
-  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(0);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(2);
   EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(DoAll(InvokeWithoutArgs([&]() { Start(&result); }),
                     SetReply(&Dot(), &nodata_)));
   Lookup();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_SUCCESS, result.status_);
-  Verify();
-  LookupTLS();
 }
 
 TEST_F(DDRUpgradeMockTest, Refused)
@@ -509,11 +507,11 @@ TEST_F(DDRUpgradeMockTest, LostStallDeferred)
         Lost *l = static_cast<Lost *>(arg);
         l->done++;
         EXPECT_NE(ARES_SUCCESS, status);
-        EXPECT_FALSE(l->socket->TLSOpen());
+        EXPECT_EQ(0U, l->socket->Open());
       },
       &lost, NULL);
   }
-  EXPECT_TRUE(socket_.TLSOpen());
+  EXPECT_EQ(1U, socket_.Open());
   Process();
   EXPECT_EQ(2, lost.done);
 }
@@ -649,10 +647,10 @@ TEST_P(DDRUpgradeRetiredMockTest, LostWhileActive)
 
   Trust(*tls_ctx_);
   MoveDot();
-  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(0);
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
-  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(2 - times);
+  EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(3 - times);
   Start(&next);
   StepUntil([&]() { return ares_queue_active_queries(channel_) <= 1; });
   EXPECT_EQ(ARES_SUCCESS, next.status_);
@@ -678,7 +676,6 @@ TEST_F(DDRUpgradeMockTest, LostAgainAfterReconnect)
   int         asked = 0;
   QueryResult first;
   QueryResult again;
-  QueryResult next;
   MockServer &before = Dot();
   UpgradeSlowly();
   EXPECT_CALL(before, OnRequest("name.test", T_A))
@@ -691,7 +688,7 @@ TEST_F(DDRUpgradeMockTest, LostAgainAfterReconnect)
 
   Trust(*tls_ctx_);
   MoveDot();
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   EXPECT_CALL(Dot(), OnRequest("name.test", T_A))
@@ -702,8 +699,6 @@ TEST_F(DDRUpgradeMockTest, LostAgainAfterReconnect)
         Dot().SetReply(&answer_);
       }
     }));
-  Start(&next);
-  StepUntil([&]() { return ares_queue_active_queries(channel_) == 1; });
   Start(&first);
   StepUntil([&]() { return asked == 2; });
   before.Disconnect();
@@ -711,7 +706,6 @@ TEST_F(DDRUpgradeMockTest, LostAgainAfterReconnect)
   EXPECT_EQ(1U, socket_.Open());
   Dot().Disconnect();
   Process();
-  EXPECT_EQ(ARES_SUCCESS, next.status_);
   EXPECT_EQ(ARES_SUCCESS, first.status_);
   EXPECT_EQ(ARES_SUCCESS, again.status_);
   Verify();
@@ -858,22 +852,14 @@ public:
 TEST_F(DDRUpgradeTCPMockTest, CancelBeforeConfirming)
 {
   QueryResult result;
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
-  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
-  Start(&result);
-  ares_query_dnsrec(
-    channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
-    [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
-      EXPECT_EQ(ARES_SUCCESS, status);
-      ares_cancel(static_cast<ares_channel_t *>(arg));
-    },
-    channel_, NULL);
-  /* With TCP Fast Open the first answer can arrive before the others */
-  for (int i = 0; i < 20 && ares_queue_active_queries(channel_) != 0; i++) {
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(2);
+  StartAfterCanceller(&result);
+  for (int i = 0; i < 20 && !result.done_; i++) {
     ProcessTogether();
   }
   EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(ARES_ECANCELLED, result.status_);
   EXPECT_EQ(0, ares_queue_active_queries(channel_));
   EXPECT_EQ(0, socket_.attempts);
   Verify();
@@ -933,12 +919,14 @@ TEST_F(DDRUpgradeResumeMockTest, ReplaceCADuringOpen)
       Trust(*other);
     }
   };
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(AtMost(1));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A))
+    .Times(testing::Between(2, 3));
   EXPECT_CALL(Dot(), OnRequest("name.test", T_A)).Times(AtMost(1));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   Lookup();
+  Lookup();
+  Lookup();
   Verify();
-  LookupPlain(2);
   EXPECT_EQ(3, socket_.attempts);
 
   /* By now that connection is closed */
@@ -1006,12 +994,17 @@ TEST_F(DDRUpgradeMockTest, ReinitDuringOpen)
 
 TEST_F(DDRUpgradeMockTest, CancelWhileConfirming)
 {
+  QueryResult result;
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(0);
   EXPECT_CALL(Dot(), OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(DoAll(InvokeWithoutArgs([this]() { ares_cancel(channel_); }),
                     SetReply(&Dot(), &nodata_)));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
-  LookupPlain();
+  Start(&result);
+  Process();
+  EXPECT_EQ(ARES_ECANCELLED, result.status_);
   EXPECT_EQ(0, ares_queue_active_queries(channel_));
+  Verify();
   Upgrade();
   LookupTLS();
 }
@@ -1025,10 +1018,10 @@ TEST_F(DDRUpgradeMockTest, DestroyWhileConfirming)
                     SetReplyData(&Dot(), std::vector<byte>())));
   Start(&result);
   StepUntil([&]() { return asked; });
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(1, ares_queue_active_queries(channel_));
+  EXPECT_EQ(2, ares_queue_active_queries(channel_));
   ares_destroy(channel_);
   channel_ = NULL;
+  EXPECT_EQ(ARES_EDESTRUCTION, result.status_);
 }
 
 #endif /* CARES_USE_CRYPTO */

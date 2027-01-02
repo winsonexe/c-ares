@@ -238,8 +238,11 @@ offers DoT at the same IP address
 and uses that after it has been verified.  This is off by default.
 
 The certificate is verified as with `strict` and no `hostname`: it must include
-the IP address of the server.  No query waits for the discovery.  Queries are
-sent in plain text until the service has been verified.  A query that loses its
+the IP address of the server.  Queries wait for the discovery before they are
+sent for the first time, but no longer than they would for an answer, and no
+longer than 2 seconds.  After that, queries are sent in plain text until the
+service has been verified.  A query that is sent to another server after a
+failure does not wait for the discovery of that one.  A query that loses its
 connection to the service is sent again on another one, which also covers a
 server that closes idle connections.  If that fails too, queries are sent in
 plain text again.  Then discovery only starts over when the channel is

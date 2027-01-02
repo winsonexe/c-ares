@@ -36,12 +36,46 @@
  * @{
  */
 
+struct ares_query;
+
+/*! Whether the designated services of a server are looked for.
+ *
+ *  \param[in] server  Server in the channel
+ *  \return ARES_FALSE if that is disabled, or it uses DNS over TLS anyway
+ */
+ares_bool_t ares_ddr_applies(const ares_server_t *server);
+
 /*! Ask for discovery of a server, if there was none since the last reset.  The
  *  discovery is only noted here, ares_ddr_send_pending() sends it.
  *
- *  \param[in] server  Server a query has just been sent to
+ *  \param[in] server  Server in the channel that a query is meant for
+ *  \param[in] now     Current time
+ *  \return ARES_TRUE if there is no result yet, a question that is sent now is
+ *          sent in plain text then
  */
-void ares_ddr_query_start(ares_server_t *server);
+ares_bool_t ares_ddr_discover(ares_server_t *server, const ares_timeval_t *now);
+
+/*! Whether a query waits for the discovery of its server.  If so, it is in
+ *  channel->queries_by_timeout without a connection, and is to be sent when it
+ *  times out there, which is as soon as the discovery is done.  That is not an
+ *  attempt to send it.  A query waits only once and only before it is sent for
+ *  the first time.
+ *
+ *  \param[in]     server  Server that was chosen for the query
+ *  \param[in,out] query   Query about to be sent.  May be gone on return if it
+ *                         waits, like one that was sent.
+ *  \param[in]     now     Current time
+ *  \return ARES_TRUE if the query must not be sent now
+ */
+ares_bool_t ares_ddr_hold(ares_server_t *server, struct ares_query *query,
+                          const ares_timeval_t *now);
+
+/*! Server that a query waited for.
+ *
+ *  \param[in] query  Query that ares_ddr_hold() returned ARES_TRUE for
+ *  \return Server, or NULL if it was removed or is not among the best any more
+ */
+ares_server_t *ares_ddr_waited_for(const struct ares_query *query);
 
 /*! Send the discovery queries that were asked for, or that the answer to an
  *  earlier one calls for.  Runs application code, so any server may be gone on
@@ -51,28 +85,34 @@ void ares_ddr_query_start(ares_server_t *server);
  */
 void ares_ddr_send_pending(ares_channel_t *channel);
 
-/*! Drop the discovery queries that are not sent yet.  One that was sent is
- *  cancelled like any other query.
+/*! Drop the discoveries that have no result yet.  Their queries are cancelled
+ *  like any other.  One that is started meanwhile causes another discovery
+ *  instead of waiting for these.
  *
  *  \param[in] channel  Initialized ares channel
  */
 void ares_ddr_cancel_pending(ares_channel_t *channel);
 
 /*! Forget what was discovered about every server, for example because the
- *  network changed.  Discovery starts over with the next query.  Connections to
- *  a service are closed once the queries on them are done.
+ *  network changed.  Discovery starts over with the next query, and those that
+ *  were waiting for it are sent.  Connections to a service are closed once the
+ *  queries on them are done.
  *
  *  \param[in] channel  Initialized ares channel
  */
 void ares_ddr_reset_all(ares_channel_t *channel);
+
+/*! Send the queries that wait for the discovery of a server to another one.
+ *
+ *  \param[in] server  Server that was removed from the channel
+ */
+void ares_ddr_server_removed(const ares_server_t *server);
 
 /*! Release the state of a server that is being freed.
  *
  *  \param[in] server  Server with no queries left
  */
 void ares_ddr_server_destroy(ares_server_t *server);
-
-struct ares_query;
 
 /*! Where to send a query.
  *

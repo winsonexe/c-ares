@@ -69,6 +69,9 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
                                          ares_query_t         *query,
                                          const ares_timeval_t *now,
                                          ares_array_t        **requeue);
+static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
+                                        const ares_timeval_t *now,
+                                        ares_array_t        **requeue);
 
 static void ares_query_remove_from_conn(ares_query_t *query)
 {
@@ -315,7 +318,8 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
 {
   ares_timeval_t now;
   size_t         i;
-  ares_status_t  status = ARES_SUCCESS;
+  ares_status_t  status  = ARES_SUCCESS;
+  ares_array_t  *requeue = NULL;
 
   if (channel == NULL || (events == NULL && nevents != 0)) {
     return ARES_EFORMERR; /* LCOV_EXCL_LINE: DefensiveCoding */
@@ -361,8 +365,8 @@ ares_status_t ares_process_fds_nolock(ares_channel_t         *channel,
   }
 
   /* A discovery that ended above because of its connection may have another
-   * question to ask */
-  ares_ddr_send_pending(channel);
+   * question to ask, or queries that waited for it */
+  (void)ares_flush_requeue(channel, &now, &requeue);
 
   if (!(flags & ARES_PROCESS_FLAG_SKIP_NON_FD)) {
     status = process_timeouts(channel, &now);
@@ -541,6 +545,8 @@ static ares_status_t process_write(ares_channel_t *channel,
 void ares_process_pending_write(ares_channel_t *channel)
 {
   ares_slist_node_t *node;
+  ares_array_t      *requeue = NULL;
+  ares_timeval_t     now;
 
   if (channel == NULL) {
     return;
@@ -606,8 +612,10 @@ void ares_process_pending_write(ares_channel_t *channel)
     node = ares_slist_node_next(node);
   }
 
-  /* A discovery that ended above may have another question to ask */
-  ares_ddr_send_pending(channel);
+  /* A discovery that ended above may have another question to ask, or queries
+   * that waited for it */
+  ares_tvnow(&now);
+  (void)ares_flush_requeue(channel, &now, &requeue);
 
 done:
   ares_channel_unlock_notify(channel);
@@ -830,6 +838,44 @@ ares_bool_t ares_server_in_channel(const ares_channel_t *channel,
   return ARES_FALSE;
 }
 
+/* Queue the queries whose wait for a discovery is over, to be sent for the
+ * first time.  They have to be first in the list of timeouts. */
+static ares_status_t ares_requeue_waited(const ares_channel_t *channel,
+                                         const ares_timeval_t *now,
+                                         ares_array_t        **requeue)
+{
+  ares_query_t *query;
+
+  while ((query = ares_slist_first_val(channel->queries_by_timeout)) != NULL &&
+         query->conn == NULL && ares_timedout(now, &query->timeout)) {
+    ares_status_t status =
+      ares_append_requeue(requeue, query, ares_ddr_waited_for(query));
+    if (status != ARES_SUCCESS) {
+      return status; /* LCOV_EXCL_LINE: OutOfMemory */
+    }
+  }
+
+  return ARES_SUCCESS;
+}
+
+/* Whether there is anything left to drain.  If there is not, this sends the
+ * discoveries that were asked for.  Queries that don't have to wait for one any
+ * longer have no connection, which the application may need to get back to us,
+ * so they are sent before we return to it. */
+static ares_bool_t ares_requeue_pending(ares_channel_t       *channel,
+                                        const ares_timeval_t *now,
+                                        ares_array_t        **requeue)
+{
+  if (*requeue == NULL || ares_array_len(*requeue) == 0) {
+    ares_ddr_send_pending(channel);
+    /* Without memory they are sent with the timeouts */
+    (void)ares_requeue_waited(channel, now, requeue);
+  }
+
+  return *requeue != NULL && ares_array_len(*requeue) > 0 ? ARES_TRUE
+                                                          : ARES_FALSE;
+}
+
 /* Drain the deferred requeue/endqueue list iteratively.  All flush sites
  * (read_answers(), process_timeouts(), and ares_send_query()) funnel through
  * here so that:
@@ -854,7 +900,7 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
     return status;
   }
 
-  while (*requeue != NULL && ares_array_len(*requeue) > 0) {
+  while (ares_requeue_pending(channel, now, requeue)) {
     ares_query_t  *query;
     ares_requeue_t entry;
     ares_status_t  internal_status;
@@ -915,9 +961,6 @@ static ares_status_t ares_flush_requeue(ares_channel_t       *channel,
       ares_dns_record_destroy(entry.dnsrec);
     }
   }
-
-  /* Before the notification, a discovery counts as an active query */
-  ares_ddr_send_pending(channel);
 
   /* Don't forget to send notification if queue emptied */
   if (*requeue != NULL) {
@@ -1224,9 +1267,17 @@ static ares_status_t process_timeouts(ares_channel_t       *channel,
       break;
     }
 
+    conn = query->conn;
+    if (conn == NULL) {
+      status = ares_requeue_waited(channel, now, &requeue);
+      if (status != ARES_SUCCESS) {
+        goto done; /* LCOV_EXCL_LINE: OutOfMemory */
+      }
+      continue;
+    }
+
     query->timeouts++;
 
-    conn = query->conn;
     if (ares_ddr_handshake_timeout(conn)) {
       status = handle_handshake_timeout(conn, now, &requeue);
       if (status == ARES_ENOMEM) {
@@ -1852,8 +1903,9 @@ static void ares_probe_failed_server(ares_channel_t      *channel,
     }
   }
 
-  /* Nothing to probe */
-  if (probe_server == NULL) {
+  /* Nothing to probe, or the question would be sent in plain text before it is
+   * known whether that is necessary */
+  if (probe_server == NULL || ares_ddr_discover(probe_server, &now)) {
     return;
   }
 
@@ -2064,6 +2116,7 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
   ares_server_t  *server;
   ares_conn_t    *conn;
   size_t          timeplus;
+  ares_timeval_t  sent;
   ares_status_t   status;
   ares_bool_t     probe_downed_server = ARES_TRUE;
   unsigned short  designated_port;
@@ -2101,6 +2154,10 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
    * recovered server that sorts behind the current best can be noticed. */
   if (requested_server != NULL || query->try_count != 0) {
     probe_downed_server = ARES_FALSE;
+  }
+
+  if (ares_ddr_hold(server, query, now)) {
+    return ARES_SUCCESS;
   }
 
   designated_port = ares_ddr_port(server, query);
@@ -2212,13 +2269,19 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
       return status;
   }
 
-  timeplus = ares_calc_query_timeout(query, server, now);
+  /* Opening the connection to a designated service can take a while, and other
+   * queries wait for that.  It is not part of the time to answer. */
+  sent = *now;
+  if (ares_ddr_applies(server)) {
+    ares_tvnow(&sent);
+  }
+  timeplus = ares_calc_query_timeout(query, server, &sent);
   /* Keep track of queries bucketed by timeout, so we can process
    * timeout events quickly.
    */
   ares_slist_node_destroy(query->node_queries_by_timeout);
-  query->ts      = *now;
-  query->timeout = *now;
+  query->ts      = sent;
+  query->timeout = sent;
   ares_timeval_add(&query->timeout, timeplus);
   query->node_queries_by_timeout =
     ares_slist_insert(channel->queries_by_timeout, query);
@@ -2244,8 +2307,6 @@ static ares_status_t ares_send_query_int(ares_server_t        *requested_server,
 
   query->conn = conn;
   conn->total_queries++;
-
-  ares_ddr_query_start(server);
 
   /* We just successfully enqueud a query, see if we should probe downed
    * servers. */

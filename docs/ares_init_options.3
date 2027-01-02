@@ -204,12 +204,17 @@ Ask each plaintext server whether it also offers DNS over TLS at the same IP
 address (RFC 9462 section 4), and use that if so.  This is off by default and
 has no effect without TLS support.
 .IP
-The question is sent in the background when a query is first sent to a server.
-If there is such a service, it is sent the question as well, and it is used for
-queries once it has answered.  Its certificate must be valid for the IP address
-of the server and issued by a CA that is trusted, see
-\fIares_set_tls_cadata(3)\fP.  No query waits for any of this, and a server
+A server is asked when there is a first query for it.  If there is such a
+service, it is sent the question as well, and it is used for queries once it has
+answered.  Its certificate must be valid for the IP address of the server and
+issued by a CA that is trusted, see \fIares_set_tls_cadata(3)\fP.  A server
 without a service that can be used is not considered to have failed.
+.IP
+Queries wait for this before they are sent for the first time, but no longer
+than they would for an answer, and no longer than 2 seconds.  Those that are not
+done waiting by then are sent in plain text, and so are those that follow until
+the service has answered.  A query that is sent to another server after a
+failure does not wait for the discovery of that one.
 .IP
 A query that loses its connection to the service is sent again on another one.
 If that fails as well, or the service can't be reached any more, queries are sent

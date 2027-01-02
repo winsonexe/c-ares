@@ -203,6 +203,7 @@ void ares_destroy_server(ares_server_t *server)
   /* Closes and unlinks every connection; each is deferred or reaped by
    * ares_close_connection() on the same rule applied below. */
   ares_close_sockets(server);
+  ares_ddr_server_removed(server);
 
   /* The caller has already unlinked this server from channel->servers, so it
    * can no longer be found -- ares_server_in_channel() and

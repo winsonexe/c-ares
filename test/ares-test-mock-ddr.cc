@@ -26,6 +26,10 @@
 /* Discovery of Designated Resolvers: what is asked, and when */
 #include "ares-test-ddr.h"
 
+extern "C" {
+#include "ares_private.h"
+}
+
 using testing::DoAll;
 using testing::InSequence;
 using testing::InvokeWithoutArgs;
@@ -100,23 +104,25 @@ int DDRSocket::Close(ares_socket_t sock, void *arg)
 
 struct ares_options *DDRMockTest::FillOptions(struct ares_options *opts,
                                               int flags, int tries,
-                                              unsigned int cache_ttl)
+                                              unsigned int cache_ttl,
+                                              int          timeout)
 {
   memset(opts, 0, sizeof(*opts));
   opts->flags          = flags;
   opts->ednspsz        = 1400;
   opts->tries          = tries;
-  opts->timeout        = 1000;
+  opts->timeout        = timeout;
   opts->qcache_max_ttl = cache_ttl;
   return opts;
 }
 
 DDRMockTest::DDRMockTest(int count, int flags, int tries, int family,
-                         unsigned int cache_ttl)
-  : MockChannelOptsTest(
-      count, family, false, false, FillOptions(&opts_, flags, tries, cache_ttl),
-      ARES_OPT_FLAGS | ARES_OPT_EDNSPSZ | ARES_OPT_TRIES | ARES_OPT_TIMEOUTMS |
-        ARES_OPT_QUERY_CACHE | ARES_OPT_NOROTATE)
+                         unsigned int cache_ttl, int timeout)
+  : MockChannelOptsTest(count, family, false, false,
+                        FillOptions(&opts_, flags, tries, cache_ttl, timeout),
+                        ARES_OPT_FLAGS | ARES_OPT_EDNSPSZ | ARES_OPT_TRIES |
+                          ARES_OPT_TIMEOUTMS | ARES_OPT_QUERY_CACHE |
+                          ARES_OPT_NOROTATE)
 {
   answer_.set_response()
     .set_aa()
@@ -160,6 +166,23 @@ void DDRMockTest::Start(QueryResult *result)
                     QueryCallback, result, NULL);
 }
 
+void DDRMockTest::StartAfterCanceller(QueryResult *result)
+{
+  ares_query_dnsrec(
+    channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+    [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
+      EXPECT_EQ(ARES_SUCCESS, status);
+      ares_cancel(static_cast<ares_channel_t *>(arg));
+    },
+    channel_, NULL);
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  Start(result);
+  /* Send both before the server answers.  With TCP Fast Open it has the first
+   * one before the other is sent. */
+  while (ProcessChannel(20000)) {
+  }
+}
+
 void DDRMockTest::Lookup()
 {
   QueryResult result;
@@ -197,20 +220,28 @@ void DDRMockTest::ProcessServers()
   }
 }
 
-void DDRMockTest::ProcessTogether()
+bool DDRMockTest::ProcessChannel(int usec)
 {
   fd_set         readers;
   fd_set         writers;
   struct timeval tv;
   int            nfds;
+  int            ready;
 
-  ProcessServers();
   FD_ZERO(&readers);
   FD_ZERO(&writers);
-  nfds = ares_fds(channel_, &readers, &writers);
-  memset(&tv, 0, sizeof(tv));
-  select(nfds, &readers, &writers, NULL, &tv);
+  nfds       = ares_fds(channel_, &readers, &writers);
+  tv.tv_sec  = 0;
+  tv.tv_usec = usec;
+  ready      = select(nfds, &readers, &writers, NULL, &tv);
   ares_process(channel_, &readers, &writers);
+  return ready > 0;
+}
+
+void DDRMockTest::ProcessTogether()
+{
+  ProcessServers();
+  ProcessChannel(0);
 }
 
 class DDRFlagOffMockTest : public DDRMockTest {
@@ -225,6 +256,24 @@ TEST_F(DDRFlagOffMockTest, NoDiscovery)
   EXPECT_CALL(server_, OnRequest(testing::_, ARES_REC_TYPE_SVCB)).Times(0);
   EXPECT_CALL(server_, OnRequest("name.test", T_A));
   Lookup();
+}
+
+/* The time to answer includes that to open the connection, as it always did */
+TEST_F(DDRFlagOffMockTest, SlowConnect)
+{
+  QueryResult    result;
+  struct timeval tv;
+  ares_set_socket_callback(
+    channel_,
+    [](ares_socket_t, int, void *) -> int {
+      ares_sleep_time(400);
+      return 0;
+    },
+    NULL);
+  Start(&result);
+  ASSERT_NE(nullptr, ares_timeout(channel_, NULL, &tv));
+  EXPECT_GE(700, tv.tv_sec * 1000 + tv.tv_usec / 1000);
+  ares_cancel(channel_);
 }
 
 #ifndef CARES_USE_CRYPTO
@@ -298,7 +347,7 @@ public:
   }
 };
 
-/* The server is asked once, after the query of the application was sent.  A
+/* The server is asked once, before the query of the application is sent.  A
  * designation that doesn't work does not change how queries are sent. */
 TEST_P(DDRFamilyMockTest, Candidate)
 {
@@ -306,10 +355,9 @@ TEST_P(DDRFamilyMockTest, Candidate)
   DNSPacket  designation;
   SetDesignation(&designation, kDiscovery, "dot.test", 853);
 
-  EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &designation));
-  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
 
   Lookup();
   EXPECT_EQ(1, socket_.attempts);
@@ -364,39 +412,77 @@ TEST_F(DDRMockTest, ChannelEDNS)
   Lookup();
 }
 
-/* Concurrent queries cause a single discovery.  It counts as an active query,
- * and neither query waits for it. */
+/* Concurrent queries cause a single discovery and both wait for it.  It counts
+ * as an active query. */
 TEST_F(DDRMockTest, Concurrent)
 {
-  struct Result {
-    ares_channel_t *channel;
-    size_t          done;
-    size_t          last_active;
-  } result = { channel_, 0, 0 };
-
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
-  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
-    .WillOnce(SetReplyData(&server_, std::vector<byte>()));
-  for (size_t i = 0; i < 2; i++) {
-    ares_query_dnsrec(
-      channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
-      [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
-        Result *res = static_cast<Result *>(arg);
-        EXPECT_EQ(ARES_SUCCESS, status);
-        res->done++;
-        res->last_active = ares_queue_active_queries(res->channel);
-      },
-      &result, NULL);
+  InSequence                  seq;
+  QueryResult                 results[2];
+  std::vector<unsigned short> started;
+  std::vector<unsigned short> sent;
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A))
+    .Times(2)
+    .WillRepeatedly(DoAll(
+      InvokeWithoutArgs([&]() {
+        const std::vector<byte> &wire = server_.LastRequest();
+        sent.push_back(static_cast<unsigned short>((wire[0] << 8) + wire[1]));
+      }),
+      SetReply(&server_, &answer_)));
+  for (QueryResult &result : results) {
+    unsigned short id = 0;
+    EXPECT_EQ(ARES_SUCCESS,
+              ares_query_dnsrec(channel_, "name.test", ARES_CLASS_IN,
+                                ARES_REC_TYPE_A, QueryCallback, &result, &id));
+    started.push_back(id);
   }
   EXPECT_EQ(3, ares_queue_active_queries(channel_));
   if (ares_threadsafety()) {
     EXPECT_EQ(ARES_ETIMEOUT, ares_queue_wait_empty(channel_, 1));
   }
   Process();
-  EXPECT_EQ(2, result.done);
-  /* Only the discovery was left when the last one was answered */
-  EXPECT_EQ(1, result.last_active);
-  EXPECT_EQ(0, socket_.attempts);
+  for (const QueryResult &result : results) {
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
+    EXPECT_EQ(0, result.timeouts_);
+  }
+  EXPECT_EQ(started, sent);
+  EXPECT_EQ(2, states_.good);
+  EXPECT_EQ(0, states_.failed);
+}
+
+class DDRLongTimeoutMockTest : public DDRMockTest {
+public:
+  DDRLongTimeoutMockTest()
+    : DDRMockTest(1, ARES_FLAG_DNS_DDR, 1, AF_INET, 0, 5000)
+  {
+  }
+};
+
+/* A query waits for 2 seconds at most.  They start with the discovery, not with
+ * the query. */
+TEST_F(DDRLongTimeoutMockTest, WaitLimit)
+{
+  QueryResult    results[2];
+  struct timeval tv;
+  for (QueryResult &result : results) {
+    Start(&result);
+    ASSERT_NE(nullptr, ares_timeout(channel_, NULL, &tv));
+    EXPECT_GE(2000, tv.tv_sec * 1000 + tv.tv_usec / 1000);
+    ares_sleep_time(50);
+  }
+  /* The discovery has the last timeout */
+  ares_slist_node_t *node = ares_slist_node_first(channel_->queries_by_timeout);
+  const ares_query_t *first =
+    static_cast<const ares_query_t *>(ares_slist_node_val(node));
+  const ares_query_t *second = static_cast<const ares_query_t *>(
+    ares_slist_node_val(ares_slist_node_next(node)));
+  EXPECT_EQ(first->timeout.sec, second->timeout.sec);
+  EXPECT_EQ(first->timeout.usec, second->timeout.usec);
+  ares_cancel(channel_);
+  for (const QueryResult &result : results) {
+    EXPECT_EQ(ARES_ECANCELLED, result.status_);
+  }
 }
 
 /* RFC 9460 section 2.4.2 */
@@ -408,11 +494,27 @@ TEST_F(DDRMockTest, Alias)
   SetDesignation(&alias, kDiscovery, "alias.test", 0);
   SetDesignation(&designation, "alias.test", "dot.test", 853);
 
-  EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &alias));
   EXPECT_CALL(server_, OnRequest("alias.test", ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &designation));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+  EXPECT_EQ(1, socket_.attempts);
+}
+
+/* Opening the connection to the service takes long if the CA certificates have
+ * to be loaded.  A query that waited has the usual time for an answer after
+ * that. */
+TEST_F(DDRMockTest, SlowConnect)
+{
+  DNSPacket designation;
+  SetDesignation(&designation, kDiscovery, "dot.test", 853);
+  socket_.on_connect = [] { ares_sleep_time(1100); };
+
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReply(&server_, &designation));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
   Lookup();
   EXPECT_EQ(1, socket_.attempts);
 }
@@ -437,7 +539,7 @@ TEST_F(DDRMockTest, AliasLimit)
 TEST_F(DDRMockTest, CancelThenDiscoverAgain)
 {
   QueryResult result;
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(1);
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(2);
   Start(&result);
   EXPECT_EQ(2, ares_queue_active_queries(channel_));
@@ -452,7 +554,7 @@ TEST_F(DDRMockTest, CancelThenDiscoverAgain)
 TEST_F(DDRMockTest, CancelBeforeDiscovery)
 {
   QueryResult result;
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(1);
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   ares_set_query_enqueue_cb(
     channel_,
@@ -464,6 +566,45 @@ TEST_F(DDRMockTest, CancelBeforeDiscovery)
   EXPECT_EQ(0, ares_queue_active_queries(channel_));
   ares_set_query_enqueue_cb(channel_, NULL, NULL);
   Lookup();
+}
+
+/* A query that is started while others are cancelled does not wait for a
+ * discovery that is going to be cancelled as well */
+TEST_F(DDRMockTest, CancelThenQueryInCallback)
+{
+  struct Next {
+    DDRMockTest *test;
+    QueryResult  result;
+  } next = { this, {} };
+
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(1);
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(2);
+  ares_query_dnsrec(
+    channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+    [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
+      Next *n = static_cast<Next *>(arg);
+      EXPECT_EQ(ARES_ECANCELLED, status);
+      n->test->Start(&n->result);
+    },
+    &next, NULL);
+  ares_cancel(channel_);
+  EXPECT_EQ(2, ares_queue_active_queries(channel_));
+  Process();
+  EXPECT_TRUE(next.result.done_);
+  EXPECT_EQ(ARES_SUCCESS, next.result.status_);
+}
+
+/* If the question can't be sent, there is no connection that an application
+ * could wait for, so the query has to go on at once */
+TEST_F(DDRMockTest, NoConnection)
+{
+  QueryResult result;
+  ares_set_socket_callback(
+    channel_, [](ares_socket_t, int, void *) -> int { return -1; }, NULL);
+  Start(&result);
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_ECONNREFUSED, result.status_);
+  EXPECT_EQ(0, ares_queue_active_queries(channel_));
 }
 
 TEST_F(DDRMockTest, DestroyWhileDiscovering)
@@ -478,7 +619,8 @@ TEST_F(DDRMockTest, DestroyWhileDiscovering)
 }
 
 /* The answer to a discovery from before a reset says nothing about the network
- * the channel is on now, even if it arrives last. */
+ * the channel is on now, even if it arrives last.  A query that was waiting for
+ * it is sent, and is what causes the next one. */
 TEST_F(DDRMockTest, ReinitWhileDiscovering)
 {
   DNSPacket      designation;
@@ -503,9 +645,18 @@ TEST_F(DDRMockTest, ReinitWhileDiscovering)
                     }),
                     SetReplyData(&server_, std::vector<byte>())));
 
+  struct timeval tv;
+  int            enqueued = 0;
   Start(&result);
+  ares_set_query_enqueue_cb(
+    channel_, [](void *arg) { ++*static_cast<int *>(arg); }, &enqueued);
   EXPECT_EQ(ARES_SUCCESS, ares_reinit(channel_));
+  EXPECT_EQ(1, enqueued);
+  ares_set_query_enqueue_cb(channel_, NULL, NULL);
   EXPECT_EQ(2, ares_queue_active_queries(channel_));
+  ASSERT_NE(nullptr, ares_timeout(channel_, NULL, &tv));
+  EXPECT_EQ(0, tv.tv_sec);
+  EXPECT_EQ(0, tv.tv_usec);
   Lookup();
   EXPECT_TRUE(result.done_);
   EXPECT_EQ(ARES_SUCCESS, result.status_);
@@ -586,8 +737,9 @@ TEST_F(DDRCacheMockTest, AnswerNotCached)
 
 class DDRTwoServersMockTest : public DDRMockTest {
 public:
-  explicit DDRTwoServersMockTest(int flags = ARES_FLAG_DNS_DDR, int tries = 4)
-    : DDRMockTest(2, flags, tries)
+  explicit DDRTwoServersMockTest(int flags = ARES_FLAG_DNS_DDR, int tries = 4,
+                                 int timeout = 1000)
+    : DDRMockTest(2, flags, tries, AF_INET, 0, timeout)
   {
     truncated_.set_response().set_aa().set_tc().add_question(
       new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
@@ -623,7 +775,8 @@ TEST_F(DDRTwoServersMockTest, FailureKeepsOrder)
   CheckOrder();
 }
 
-/* Discovery starts over if there is no answer for the target of an alias */
+/* Discovery starts over if there is no answer for the target of an alias.  The
+ * query waits no longer than it would for an answer, so it is sent first. */
 TEST_F(DDRTwoServersMockTest, AliasUnanswered)
 {
   InSequence seq;
@@ -632,11 +785,11 @@ TEST_F(DDRTwoServersMockTest, AliasUnanswered)
   SetDesignation(&alias, kDiscovery, "alias.test", 0);
   SetDesignation(&designation, "alias.test", "dot.test", 853);
 
-  EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &alias));
   EXPECT_CALL(server_, OnRequest("alias.test", ARES_REC_TYPE_SVCB))
     .WillOnce(SetReplyData(&server_, std::vector<byte>()));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &alias));
   EXPECT_CALL(server_, OnRequest("alias.test", ARES_REC_TYPE_SVCB))
@@ -682,25 +835,95 @@ TEST_F(DDRTwoServersMockTest, TruncatedReply)
   EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReply(&server_, &truncated_))
-    .WillOnce(SetReply(&server_, &designation));
+    .WillOnce(DoAll(
+      InvokeWithoutArgs([this]() { EXPECT_TRUE(server_.LastRequestTCP()); }),
+      SetReply(&server_, &designation)));
   EXPECT_CALL(*servers_[1], OnRequest(testing::_, testing::_)).Times(0);
   Lookup();
-  EXPECT_TRUE(server_.LastRequestTCP());
   EXPECT_EQ(1, socket_.attempts);
 }
 
-/* Each server is asked itself, when a query is first sent to it */
+/* Each server is asked itself, when there is a query for it.  The one that
+ * moves on to it does not wait another time. */
 TEST_F(DDRTwoServersMockTest, Failover)
 {
-  DNSPacket servfail;
+  InSequence seq;
+  DNSPacket  servfail;
   servfail.set_response().set_rcode(SERVFAIL).add_question(
     new DNSQuestion("name.test", T_A));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   EXPECT_CALL(server_, OnRequest("name.test", T_A))
     .WillOnce(SetReply(&server_, &servfail));
-  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   EXPECT_CALL(*servers_[1], OnRequest("name.test", T_A));
   EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
   Lookup();
+}
+
+/* That includes a query that could not be sent to the first one */
+TEST_F(DDRTwoServersMockTest, FailedSendDoesNotWait)
+{
+  InSequence seq;
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(*servers_[1], OnRequest("name.test", T_A));
+  EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  Lookup();
+  socket_.fail_send = 1;
+  Lookup();
+  EXPECT_EQ(1, states_.failed);
+}
+
+/* The result for one server is not what a query for the other one waits for */
+TEST_F(DDRTwoServersMockTest, WaitForOwnServer)
+{
+  QueryResult first;
+  QueryResult second;
+  char       *servers = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, servers);
+  const std::string both  = servers;
+  const size_t      comma = both.find(',');
+  ares_free_string(servers);
+
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillRepeatedly(SetReplyData(&server_, std::vector<byte>()));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() { EXPECT_TRUE(second.done_); }),
+                    SetReply(&server_, &answer_)));
+  EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(*servers_[1], OnRequest("name.test", T_A));
+  Start(&first);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_ports_csv(
+              channel_,
+              (both.substr(comma + 1) + "," + both.substr(0, comma)).c_str()));
+  Start(&second);
+  Process(1500);
+  EXPECT_EQ(ARES_SUCCESS, first.status_);
+  EXPECT_EQ(ARES_SUCCESS, second.status_);
+}
+
+/* A server that failed in the meantime is not the best choice any more */
+TEST_F(DDRTwoServersMockTest, ServerFailsWhileWaiting)
+{
+  QueryResult first;
+  QueryResult second;
+  DNSPacket   servfail;
+  servfail.set_response().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("name.test", T_A));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(2);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() {
+                      EXPECT_EQ(ARES_SUCCESS,
+                                ares_reinit_after_restore(channel_));
+                      Start(&second);
+                    }),
+                    SetReply(&server_, &servfail)));
+  EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(*servers_[1], OnRequest("name.test", T_A)).Times(2);
+  Start(&first);
+  Process();
+  EXPECT_EQ(ARES_SUCCESS, first.status_);
+  EXPECT_EQ(ARES_SUCCESS, second.status_);
 }
 
 /* Running out of memory does not keep the server from being asked later */
@@ -725,7 +948,7 @@ TEST_F(DDRMockTest, DiscoverAgainAfterOutOfMemory)
   }
 }
 
-/* The discovery of a removed server ends, the query moves on */
+/* The discovery of a removed server ends, the query moves on at once */
 TEST_F(DDRTwoServersMockTest, RemoveServerWhileDiscovering)
 {
   QueryResult result;
@@ -743,9 +966,85 @@ TEST_F(DDRTwoServersMockTest, RemoveServerWhileDiscovering)
   EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
+/* The limit is over, but nobody looked at the timeouts since.  Something else
+ * is the first of them, which must not make another query wait. */
+TEST_F(DDRTwoServersMockTest, StartAfterLimit)
+{
+  const std::vector<byte> nothing;
+  QueryResult             results[3];
+  size_t                  parked  = 0;
+  char                   *servers = ares_get_servers_csv(channel_);
+  ASSERT_NE(nullptr, servers);
+  const std::string both  = servers;
+  const size_t      comma = both.find(',');
+  ares_free_string(servers);
+
+  Lookup();
+  EXPECT_CALL(server_, OnRequest("name.test", T_A))
+    .WillRepeatedly(SetReplyData(&server_, nothing));
+  EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillRepeatedly(SetReplyData(servers_[1].get(), nothing));
+  EXPECT_CALL(*servers_[1], OnRequest("name.test", T_A))
+    .Times(testing::AtLeast(2));
+  Start(&results[0]);
+  ares_sleep_time(20);
+  ASSERT_EQ(ARES_SUCCESS,
+            ares_set_servers_ports_csv(
+              channel_,
+              (both.substr(comma + 1) + "," + both.substr(0, comma)).c_str()));
+  Start(&results[1]);
+  ares_sleep_time(1100);
+  Start(&results[2]);
+
+  for (ares_slist_node_t *node =
+         ares_slist_node_first(channel_->queries_by_timeout);
+       node != nullptr; node = ares_slist_node_next(node)) {
+    const ares_query_t *query =
+      static_cast<const ares_query_t *>(ares_slist_node_val(node));
+    parked += query->conn == nullptr ? 1 : 0;
+  }
+  EXPECT_EQ(1U, parked);
+
+  Process();
+  EXPECT_EQ(ARES_SUCCESS, results[1].status_);
+  EXPECT_EQ(0, results[1].timeouts_);
+  EXPECT_EQ(ARES_SUCCESS, results[2].status_);
+}
+
+/* A probe has the question of the query, so the server is asked first whether
+ * there is a need to send it in plain text */
+TEST_F(DDRTwoServersMockTest, ProbeAfterDiscovery)
+{
+  DNSPacket servfail;
+  servfail.set_response().set_rcode(SERVFAIL).add_question(
+    new DNSQuestion("name.test", T_A));
+  channel_->server_retry_chance = 1;
+  channel_->server_retry_delay  = 0;
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A))
+    .WillOnce(SetReply(&server_, &servfail));
+  Lookup();
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  testing::Mock::VerifyAndClearExpectations(&server_);
+
+  /* The other server is the first choice now.  A query that waited for it does
+   * not cause a probe. */
+  EXPECT_CALL(server_, OnRequest(testing::_, testing::_)).Times(0);
+  Lookup();
+  testing::Mock::VerifyAndClearExpectations(&server_);
+
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(0);
+  Lookup();
+  testing::Mock::VerifyAndClearExpectations(&server_);
+
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  Lookup();
+}
+
 /* When out of memory, the query of a discovery can be left behind instead of
- * being sent again, here over TCP, and only end when its server is gone.  By
- * then the other query is done, and so is the discovery of the other server. */
+ * being sent again, here over TCP.  The query that waits for it is sent once
+ * the server is gone.  By then the discovery of the other server is done. */
 TEST_F(DDRTwoServersMockTest, RemoveServerOutOfMemory)
 {
   char *servers = ares_get_servers_csv(channel_);
@@ -756,8 +1055,7 @@ TEST_F(DDRTwoServersMockTest, RemoveServerOutOfMemory)
   ASSERT_EQ(ARES_SUCCESS, ares_set_servers_ports_csv(channel_, second.c_str()));
   Lookup();
   int fail = 0;
-  // An answer that can't be read for lack of memory is asked for again.
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(testing::AtLeast(40));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(testing::AtLeast(1));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillRepeatedly(
       DoAll(SetReply(&server_, &truncated_), InvokeWithoutArgs([&] {
@@ -774,37 +1072,38 @@ TEST_F(DDRTwoServersMockTest, RemoveServerOutOfMemory)
     EXPECT_EQ(2, ares_queue_active_queries(channel_));
     Process();
     ClearFails();
-    EXPECT_TRUE(result.done_);
     ASSERT_EQ(ARES_SUCCESS,
               ares_set_servers_ports_csv(channel_, second.c_str()));
+    Process();
+    EXPECT_TRUE(result.done_);
+    EXPECT_EQ(ARES_SUCCESS, result.status_);
     ares_cancel(channel_);
     EXPECT_EQ(0, ares_queue_active_queries(channel_));
   }
 }
 
-/* A query and the discovery share a connection, which fails when something is
- * sent.  That is held against the server no matter which of the two was sent,
- * so the query moves on to the other server. */
 class DDRSendFailureMockTest : public DDRTwoServersMockTest {
 public:
-  DDRSendFailureMockTest() : DDRTwoServersMockTest(ARES_FLAG_DNS_DDR, 1)
+  DDRSendFailureMockTest() : DDRTwoServersMockTest(ARES_FLAG_DNS_DDR, 1, 3000)
   {
-    EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(1);
-    EXPECT_CALL(*servers_[1], OnRequest("name.test", T_A)).Times(1);
-    EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
-      .Times(1);
   }
 };
 
+/* That the discovery can't be sent is not held against the server */
 TEST_F(DDRSendFailureMockTest, SendDiscovery)
 {
-  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(0);
-  socket_.fail_send = 2;
+  EXPECT_CALL(server_, OnRequest("name.test", T_A));
+  EXPECT_CALL(*servers_[1], OnRequest(testing::_, testing::_)).Times(0);
+  socket_.fail_send = 1;
   Lookup();
-  EXPECT_EQ(1, states_.failed);
+  EXPECT_EQ(0, states_.failed);
   EXPECT_EQ(1, states_.good);
 }
 
+/* A query and the discovery share a connection, which fails when the query is
+ * sent.  The query moves on to the other server and does not wait there.  It
+ * does not wait for the first one either, as the query before it has waited as
+ * long as any may. */
 TEST_F(DDRSendFailureMockTest, SendQueryWhileDiscovering)
 {
   struct Second {
@@ -813,6 +1112,12 @@ TEST_F(DDRSendFailureMockTest, SendQueryWhileDiscovering)
     QueryResult             result;
   } second = { this, &socket_, {} };
 
+  {
+    InSequence seq;
+    EXPECT_CALL(*servers_[1], OnRequest("name.test", T_A));
+    EXPECT_CALL(*servers_[1], OnRequest(kDiscovery, ARES_REC_TYPE_SVCB));
+  }
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(1);
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
     .WillOnce(SetReplyData(&server_, std::vector<byte>()));
   ares_query_dnsrec(
@@ -845,56 +1150,57 @@ TEST_F(DDRTCPMockTest, CancelBeforeAlias)
   DNSPacket   alias;
   QueryResult result;
   SetDesignation(&alias, kDiscovery, "alias.test", 0);
-  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(3);
+  EXPECT_CALL(server_, OnRequest("name.test", T_A)).Times(2);
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReply(&server_, &alias))
     .WillOnce(SetReply(&server_, &alias))
     .WillOnce(SetReply(&server_, &nodata_));
   EXPECT_CALL(server_, OnRequest("alias.test", testing::_)).Times(0);
-  Start(&result);
-  ares_query_dnsrec(
-    channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
-    [](void *arg, ares_status_t status, size_t, const ares_dns_record_t *) {
-      EXPECT_EQ(ARES_SUCCESS, status);
-      ares_cancel(static_cast<ares_channel_t *>(arg));
-    },
-    channel_, NULL);
-  /* With TCP Fast Open the first answer can arrive before the others */
-  for (int i = 0; i < 20 && ares_queue_active_queries(channel_) != 0; i++) {
+  StartAfterCanceller(&result);
+  for (int i = 0; i < 20 && !result.done_; i++) {
     ProcessTogether();
   }
   EXPECT_TRUE(result.done_);
-  EXPECT_EQ(ARES_SUCCESS, result.status_);
+  EXPECT_EQ(ARES_ECANCELLED, result.status_);
   EXPECT_EQ(0, ares_queue_active_queries(channel_));
   Lookup();
 }
 
-/* A question that could not be written is asked again right away, no other
- * query has to be sent for that */
+/* A question that could not be written is asked again right away.  When it is
+ * given up, the query that waited is sent right away.  Neither takes another
+ * call, which the application does not know to be due. */
 TEST_F(DDRTCPMockTest, PendingWriteFailure)
 {
-  bool        pending = false;
-  QueryResult result;
-  DNSPacket   alias;
+  bool           pending;
+  QueryResult    result;
+  DNSPacket      alias;
+  struct timeval tv;
   SetDesignation(&alias, kDiscovery, "alias.test", 0);
   ares_set_pending_write_cb(
     channel_, [](void *arg) { *static_cast<bool *>(arg) = true; }, &pending);
   EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
-    .WillOnce(SetReply(&server_, &alias))
-    .WillOnce(SetReply(&server_, &nodata_));
+    .Times(2)
+    .WillRepeatedly(SetReply(&server_, &alias));
   EXPECT_CALL(server_, OnRequest("alias.test", testing::_)).Times(0);
 
   Start(&result);
-  for (int i = 0; i < 20 && !pending; i++) {
-    ProcessTogether();
+  for (int left = 2; left > 0; left--) {
+    pending = false;
+    for (int i = 0; i < 20 && !pending; i++) {
+      ProcessTogether();
+    }
+    EXPECT_TRUE(pending);
+    EXPECT_EQ(2, ares_queue_active_queries(channel_));
+    socket_.fail_send = 1;
+    ares_process_pending_write(channel_);
+    EXPECT_EQ(left, ares_queue_active_queries(channel_));
   }
-  EXPECT_TRUE(result.done_);
-  EXPECT_TRUE(pending);
-  EXPECT_EQ(1, ares_queue_active_queries(channel_));
-  socket_.fail_send = 1;
-  ares_process_pending_write(channel_);
-  EXPECT_EQ(1, ares_queue_active_queries(channel_));
+  ASSERT_NE(nullptr, ares_timeout(channel_, NULL, &tv));
+  EXPECT_LT(0, tv.tv_sec * 1000 + tv.tv_usec / 1000);
   Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
   ares_set_pending_write_cb(channel_, NULL, NULL);
 }
 
@@ -902,9 +1208,10 @@ TEST_F(DDRTCPMockTest, PendingWriteFailure)
  * application may leave the timeouts for later */
 TEST_F(DDRTCPMockTest, ReadFailure)
 {
-  bool        lost = false;
-  QueryResult result;
-  auto        process_events = [this]() {
+  int            lost = 0;
+  QueryResult    result;
+  struct timeval tv;
+  auto           process_events = [this]() {
     ares_socket_t socks[ARES_GETSOCK_MAXNUM] = {};
     int           bits = ares_getsock(channel_, socks, ARES_GETSOCK_MAXNUM);
     for (int i = 0; i < ARES_GETSOCK_MAXNUM; i++) {
@@ -924,23 +1231,26 @@ TEST_F(DDRTCPMockTest, ReadFailure)
   };
   EXPECT_CALL(server_, OnRequest("name.test", T_A));
   EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
-    .WillOnce(InvokeWithoutArgs([&]() {
+    .Times(2)
+    .WillRepeatedly(InvokeWithoutArgs([&]() {
       server_.Disconnect();
-      lost = true;
-    }))
-    .WillOnce(SetReply(&server_, &nodata_));
+      lost++;
+    }));
 
   Start(&result);
-  for (int i = 0; i < 20 && !lost; i++) {
-    ProcessServers();
-    process_events();
+  for (int left = 2; left > 0; left--) {
+    for (int i = 0; i < 20 && lost == 2 - left; i++) {
+      ProcessServers();
+      process_events();
+    }
+    EXPECT_EQ(left, ares_queue_active_queries(channel_));
   }
-  /* The answer and the end of the connection can be two events */
-  process_events();
-  EXPECT_TRUE(lost);
-  EXPECT_TRUE(result.done_);
-  EXPECT_EQ(1, ares_queue_active_queries(channel_));
+  EXPECT_EQ(2, lost);
+  ASSERT_NE(nullptr, ares_timeout(channel_, NULL, &tv));
+  EXPECT_LT(0, tv.tv_sec * 1000 + tv.tv_usec / 1000);
   Process();
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
 }
 
 class DDRNoCheckRespMockTest : public DDRTwoServersMockTest {
@@ -971,6 +1281,57 @@ TEST_F(DDRNoCheckRespMockTest, TruncatedResponse)
     .WillOnce(SetReply(&server_, &truncated));
   CheckOrder();
 }
+
+#  ifdef CARES_THREADS
+/* The same with the event thread, which sends the query */
+class DDREventThreadMockTest : public MockEventThreadOptsTest {
+public:
+  DDREventThreadMockTest()
+    : MockEventThreadOptsTest(
+        1, ARES_EVSYS_DEFAULT, AF_INET, false, FillOptions(&opts_),
+        ARES_OPT_FLAGS | ARES_OPT_TRIES | ARES_OPT_TIMEOUTMS)
+  {
+  }
+
+private:
+  static struct ares_options *FillOptions(struct ares_options *opts)
+  {
+    memset(opts, 0, sizeof(*opts));
+    opts->flags   = ARES_FLAG_DNS_DDR;
+    opts->tries   = 1;
+    opts->timeout = 5000;
+    return opts;
+  }
+
+  struct ares_options opts_;
+};
+
+TEST_F(DDREventThreadMockTest, RestoreWhileWaiting)
+{
+  DNSPacket   answer;
+  DNSPacket   nodata;
+  QueryResult result;
+  answer.set_response()
+    .set_aa()
+    .add_question(new DNSQuestion("name.test", T_A))
+    .add_answer(new DNSARR("name.test", 100, { 1, 2, 3, 4 }));
+  nodata.set_response().set_aa().add_question(
+    new DNSQuestion(kDiscovery, ARES_REC_TYPE_SVCB));
+  EXPECT_CALL(server_, OnRequest("name.test", T_A))
+    .WillOnce(SetReply(&server_, &answer));
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReplyData(&server_, std::vector<byte>()))
+    .WillOnce(SetReply(&server_, &nodata));
+  ares_query_dnsrec(channel_, "name.test", ARES_CLASS_IN, ARES_REC_TYPE_A,
+                    QueryCallback, &result, NULL);
+  EXPECT_EQ(ARES_SUCCESS, ares_reinit_after_restore(channel_));
+  /* Only the first discovery is left then */
+  ProcessCancelWhen(
+    [this]() { return ares_queue_active_queries(channel_) <= 1; });
+  EXPECT_TRUE(result.done_);
+  EXPECT_EQ(ARES_SUCCESS, result.status_);
+}
+#  endif
 
 #endif /* CARES_USE_CRYPTO */
 
