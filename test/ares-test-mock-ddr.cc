@@ -231,8 +231,8 @@ bool DDRMockTest::ProcessChannel(int usec)
   FD_ZERO(&readers);
   FD_ZERO(&writers);
   nfds       = ares_fds(channel_, &readers, &writers);
-  tv.tv_sec  = 0;
-  tv.tv_usec = usec;
+  tv.tv_sec  = usec / 1000000;
+  tv.tv_usec = usec % 1000000;
   ready      = select(nfds, &readers, &writers, NULL, &tv);
   ares_process(channel_, &readers, &writers);
   return ready > 0;
