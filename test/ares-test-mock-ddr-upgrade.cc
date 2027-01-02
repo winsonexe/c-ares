@@ -1264,6 +1264,8 @@ TEST_F(DDRUpgradeMockTest, CancelWhileRefreshing)
                     SetReply(&server_, &nodata_)));
   Start(&result);
   Process();
+  /* The service may not have read the query that was canceled yet */
+  ProcessServers();
   EXPECT_TRUE(result.done_);
   Verify();
   LookupTLS();
