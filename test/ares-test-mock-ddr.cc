@@ -772,6 +772,12 @@ public:
       .Times(1);
   }
 
+  /* The first server may not have read yet what was sent to it */
+  void TearDown() override
+  {
+    ProcessServers();
+  }
+
   /* 1 is the next one */
   void FailSend(int nth)
   {
