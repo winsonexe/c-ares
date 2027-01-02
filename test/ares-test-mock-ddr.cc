@@ -910,7 +910,16 @@ TEST_F(DDRTwoServersMockTest, ServerFailsWhileWaiting)
   DNSPacket   servfail;
   servfail.set_response().set_rcode(SERVFAIL).add_question(
     new DNSQuestion("name.test", T_A));
-  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB)).Times(2);
+  EXPECT_CALL(server_, OnRequest(kDiscovery, ARES_REC_TYPE_SVCB))
+    .WillOnce(SetReply(&server_, &nodata_))
+    .WillOnce(DoAll(InvokeWithoutArgs([&]() {
+                      /* The failure was sent before, on another connection.
+                       * That does not mean that it is received first. */
+                      while (states_.failed == 0 && ProcessChannel(1000000)) {
+                      }
+                      EXPECT_EQ(1, states_.failed);
+                    }),
+                    SetReply(&server_, &nodata_)));
   EXPECT_CALL(server_, OnRequest("name.test", T_A))
     .WillOnce(DoAll(InvokeWithoutArgs([&]() {
                       EXPECT_EQ(ARES_SUCCESS,
